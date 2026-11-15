@@ -163,7 +163,7 @@ change requires a builder/normalization version bump as appropriate.
 Default output directory: `build/taiwan-new-books-index/` (ignored build output).
 
 - `taiwan-new-books-<content_version>.sqlite`: local uncompressed artifact.
-- `taiwan-new-books-<content_version>.sqlite.gz`: immutable published data asset.
+- `taiwan-new-books-<content_version>-<gzip_sha256>.sqlite.gz`: immutable published data asset.
 - `taiwan-new-books-manifest.json`: stable manifest, replaced last.
 
 Manifest fields include `format_version`, `sqlite_schema_version`,
@@ -184,7 +184,9 @@ do not affect identity or SQLite bytes. Explicit `--built-at` or `SOURCE_DATE_EP
 can make manifest timestamps reproducible. Gzip uses mtime=0 and no source filename.
 Equivalent input resources produce identical bytes in the same pinned runtime;
 SQLite/zlib runtime differences can affect binary encoding. A same-version byte
-conflict fails closed; never overwrite an immutable asset or silently change its hash.
+change receives a distinct gzip-hash-qualified asset name; an existing same-name byte
+conflict still fails closed. Never overwrite an immutable asset or silently change its hash.
+Previously published content-version-only asset names remain valid through their manifests.
 
 Validation checks SQLite header, application ID, user_version, integrity, foreign
 keys, required tables/columns, total/per-source counts, source descriptors, content

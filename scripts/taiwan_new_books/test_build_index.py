@@ -19,7 +19,7 @@ from build_index import (
     SOURCE_PAGE, BuildError, build_index, digest_bytes, discover_sources, isbn10_to_isbn13,
     is_valid_isbn10, is_valid_isbn13, load_sources_config, normalize_text, normalized_isbns,
     parse_isbns, sha256_file, validate_outputs, reconstruct_raw_record, RAW_LAYOUT_VERSION,
-    canonical, RAW_FIELDS, read_sources, verify_source_rows, content_version,
+    canonical, RAW_FIELDS, read_sources, verify_source_rows, content_version, data_asset_name,
 )
 
 HEADERS = ["申請書名", "作者", "出版機構", "預訂出版日", "ISBN", "頁數", "作品語文",
@@ -215,6 +215,36 @@ class BuildIndexTest(unittest.TestCase):
         self.assertEqual(m1, m2)
         for name in (m1["sqlite_asset"], m1["data_asset"], OUTPUT_MANIFEST):
             self.assertEqual((o1 / name).read_bytes(), (o2 / name).read_bytes())
+
+    def test_data_asset_name_uses_logical_and_binary_identity(self):
+        version = "1" * 64
+        first_hash = "2" * 64
+        second_hash = "3" * 64
+        self.assertEqual(
+            f"taiwan-new-books-{version}-{first_hash}.sqlite.gz",
+            data_asset_name(version, first_hash),
+        )
+        self.assertEqual(data_asset_name(version, first_hash), data_asset_name(version, first_hash))
+        self.assertNotEqual(data_asset_name(version, first_hash), data_asset_name(version, second_hash))
+
+    def test_manifest_data_asset_contains_content_and_gzip_hashes(self):
+        _, manifest = self.build([self.source()])
+        self.assertEqual(
+            f"taiwan-new-books-{manifest['content_version']}-{manifest['gzip_sha256']}.sqlite.gz",
+            manifest["data_asset"],
+        )
+
+    def test_legacy_content_version_only_data_asset_remains_valid(self):
+        output, manifest = self.build([self.source()])
+        current_path = output / manifest["data_asset"]
+        legacy_name = f"taiwan-new-books-{manifest['content_version']}.sqlite.gz"
+        current_path.replace(output / legacy_name)
+        manifest["data_asset"] = legacy_name
+        (output / OUTPUT_MANIFEST).write_text(
+            json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        validate_outputs(output)
 
     def test_same_isbn_title_different_edition_preserved(self):
         out, m = self.build([self.source(rows=[self.row(), self.row(版次="增訂二版")])])
@@ -568,6 +598,8 @@ else: sys.exit(2)
         self.assertNotIn("--clobber", text[data:manifest])
         self.assertNotIn("gh release delete", text)
         self.assertIn('sha256_file(existing)', text[data:manifest])
+        self.assertIn('["data_asset"]', text[data:manifest])
+        self.assertNotIn('["content_version"]', text[data:manifest])
         self.assertIn('previous.get("content_version")', text)
         self.assertIn('--clobber', text[manifest:])
 

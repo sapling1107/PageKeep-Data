@@ -28,7 +28,9 @@ GitHub Release tag: `taiwan-new-books-index`.
 
 The Android entry point is the [stable manifest](https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest.json),
 available after the first successful publication. It names an immutable
-`taiwan-new-books-<content_version>.sqlite.gz` asset in this same public release.
+`taiwan-new-books-<content_version>-<gzip_sha256>.sqlite.gz` asset in this same public
+release. Existing manifests may continue to name the earlier
+`taiwan-new-books-<content_version>.sqlite.gz` form.
 Manifest archives are named
 `taiwan-new-books-manifest-<manifest_sha256>.json`.
 

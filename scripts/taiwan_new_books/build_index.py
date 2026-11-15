@@ -312,6 +312,12 @@ def content_version(sources: list[dict]) -> str:
     return digest_bytes(canonical(contract).encode())
 
 
+def data_asset_name(version: str, gzip_sha256: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]{64}", version) or not re.fullmatch(r"[0-9a-f]{64}", gzip_sha256):
+        raise BuildError("Invalid content or gzip SHA-256 for asset filename")
+    return f"taiwan-new-books-{version}-{gzip_sha256}.sqlite.gz"
+
+
 def coverage(sources: list[dict]) -> dict:
     months = sorted({s["month"] for s in sources})
     return {"coverage_start": months[0], "coverage_end": months[-1], "coverage_months": months,
@@ -462,10 +468,11 @@ def validate_outputs(output_dir: Path) -> None:
     if manifest["content_version"] != version or any(manifest.get(k) != v for k, v in coverage(sources).items()):
         raise BuildError("Content version/coverage mismatch")
     sqlite_name = f"taiwan-new-books-{version}.sqlite"
-    gzip_name = sqlite_name + ".gz"
-    if manifest["sqlite_asset"] != sqlite_name or manifest["data_asset"] != gzip_name:
+    gzip_name = data_asset_name(version, manifest["gzip_sha256"])
+    legacy_gzip_name = sqlite_name + ".gz"
+    if manifest["sqlite_asset"] != sqlite_name or manifest["data_asset"] not in {gzip_name, legacy_gzip_name}:
         raise BuildError("Unsafe or inconsistent asset filename")
-    sqlite_path, gzip_path = output_dir / sqlite_name, output_dir / gzip_name
+    sqlite_path, gzip_path = output_dir / sqlite_name, output_dir / manifest["data_asset"]
     for path, size_key, hash_key in ((sqlite_path, "uncompressed_size", "sqlite_sha256"),
                                      (gzip_path, "compressed_size", "gzip_sha256")):
         if path.stat().st_size != manifest[size_key] or sha256_file(path) != manifest[hash_key]:
@@ -562,11 +569,14 @@ def build_index(output_dir: Path, resources: list[dict] | None = None,
     # Same filesystem staging; manifest is the last file replaced locally too.
     with tempfile.TemporaryDirectory(prefix=".index-", dir=output_dir) as temporary:
         staged = Path(temporary)
-        sqlite_path, gzip_path = staged / sqlite_name, staged / (sqlite_name + ".gz")
+        sqlite_path, staged_gzip_path = staged / sqlite_name, staged / (sqlite_name + ".gz")
         round_trip = create_database(sqlite_path, sources, books, version)
-        with sqlite_path.open("rb") as src, gzip_path.open("wb") as dst:
+        with sqlite_path.open("rb") as src, staged_gzip_path.open("wb") as dst:
             with gzip.GzipFile(filename="", mode="wb", fileobj=dst, mtime=0) as compressed:
                 shutil.copyfileobj(src, compressed)
+        gzip_sha256 = sha256_file(staged_gzip_path)
+        gzip_path = staged / data_asset_name(version, gzip_sha256)
+        os.replace(staged_gzip_path, gzip_path)
         manifest = {"format_version": FORMAT_VERSION, "sqlite_schema_version": SQLITE_SCHEMA_VERSION,
                     "normalization_version": NORMALIZATION_VERSION, "builder_version": BUILDER_VERSION,
                     "unicode_version": unicodedata.unidata_version, "content_version": version,
@@ -576,7 +586,7 @@ def build_index(output_dir: Path, resources: list[dict] | None = None,
                     "raw_layout_version": RAW_LAYOUT_VERSION, "source_round_trip": round_trip,
                     "sqlite_asset": sqlite_path.name, "data_asset": gzip_path.name,
                     "uncompressed_size": sqlite_path.stat().st_size, "compressed_size": gzip_path.stat().st_size,
-                    "sqlite_sha256": sha256_file(sqlite_path), "gzip_sha256": sha256_file(gzip_path)}
+                    "sqlite_sha256": sha256_file(sqlite_path), "gzip_sha256": gzip_sha256}
         (staged / OUTPUT_MANIFEST).write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         validate_outputs(staged)
         # Immutable content names must never acquire different bytes.
