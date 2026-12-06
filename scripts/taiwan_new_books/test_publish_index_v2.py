@@ -1,17 +1,21 @@
 from contextlib import redirect_stderr
 import csv
 import io
+import gzip
 import json
 from pathlib import Path
-from subprocess import CalledProcessError
+from subprocess import CalledProcessError, CompletedProcess
 import sqlite3
+import shutil
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
-from build_index import OUTPUT_MANIFEST, BuildError, build_index, digest_bytes
+from build_index import OUTPUT_MANIFEST, BuildError, build_index, data_asset_name, digest_bytes
 from publish_index_v2 import (
-    Asset, GitHubRelease, PublicationError, V2_POINTER, main, publish, rollback, verify_remote,
+    Asset, GitHubRelease, PublicationError, V2_POINTER, check_actions_publication,
+    main, publish, rollback, verify_public_pointer, verify_remote,
 )
 
 LEGACY = "taiwan-new-books-manifest.json"
@@ -61,16 +65,23 @@ class MockRelease:
         del self.assets[V2_POINTER]
 
 
-def fixture_build(path, title):
+def fixture_build(path, title, *, resources=None):
+    if resources is None:
+        resources = [("2026-10", "fixture", [title])]
     path.mkdir()
-    source = path / "source.csv"
-    with source.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.writer(stream)
-        writer.writerow(["申請書名", "作者", "出版機構簡稱", "預訂出版日", "ISBN", "頁數", "作品語文", "作品語文(其他)", "出版形式"])
-        writer.writerow([title, "", "書房", "2026-10-00", "", "", "", "", ""])
+    inputs = []
+    for month, name, titles in resources:
+        source = path / (name + ".csv")
+        with source.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["申請書名", "作者", "出版機構簡稱", "預訂出版日", "ISBN", "頁數",
+                             "作品語文", "作品語文(其他)", "出版形式"])
+            for item in titles:
+                writer.writerow([item, "", "書房", month + "-00", "", "", "", "", ""])
+        inputs.append({"month": month, "url": f"https://isbn.ncl.edu.tw/{name}.csv",
+                       "path": source, "sha256": digest_bytes(source.read_bytes())})
     builder_file = path / "index"
-    build_index(builder_file, [{"month": "2026-10", "url": "https://isbn.ncl.edu.tw/fixture.csv",
-                                "path": source, "sha256": digest_bytes(source.read_bytes())}])
+    build_index(builder_file, inputs)
     return builder_file
 
 
@@ -109,6 +120,205 @@ class PublishIndexTest(unittest.TestCase):
         self.assertFalse(publish(self.output, self.release))
         self.assertIn(("download", self.manifest["data_asset"]), self.release.operations)
         self.assertFalse(any(op in {"upload", "remove"} for op, _ in self.release.operations))
+
+    def automatic(self, output):
+        with patch("publish_index_v2.check_main_head"), patch("publish_index_v2.verify_public_pointer"):
+            return publish(output, self.release, automatic_commit="a" * 40)
+
+    def assert_rejected_without_writes(self, path, reason):
+        original = dict(self.release.assets)
+        self.release.operations.clear()
+        with self.assertRaisesRegex((PublicationError, BuildError, ValueError), reason):
+            self.automatic(path)
+        self.assertEqual(original, self.release.assets)
+        self.assertFalse(any(op in {"upload", "remove"} for op, _ in self.release.operations))
+
+    def seed_current(self, document):
+        body = json.dumps(document).encode()
+        self.release.seed(V2_POINTER, body)
+        self.release.seed(f"taiwan-new-books-manifest-{digest_bytes(body)}.json", body)
+
+    def test_automatic_equal_or_metadata_only_noop(self):
+        publish(self.output, self.release)
+        for metadata_only in (False, True):
+            with self.subTest(metadata_only=metadata_only):
+                if metadata_only:
+                    manifest = json.loads(self.body)
+                    manifest["built_at"] = "2026-12-05T00:00:00Z"
+                    manifest["sources"][0].update(retrieved_at="2026-12-05T00:00:00Z", last_modified="changed")
+                    (self.output / OUTPUT_MANIFEST).write_text(json.dumps(manifest))
+                self.release.operations.clear()
+                old = dict(self.release.assets)
+                self.assertFalse(self.automatic(self.output))
+                self.assertEqual(old, self.release.assets)
+                self.assertIn(("download", self.archive), self.release.operations)
+                self.assertFalse(any(op in {"upload", "remove"} for op, _ in self.release.operations))
+
+    def test_automatic_new_month_or_updated_official_bytes(self):
+        publish(self.output, self.release)
+        for label, resources in (
+            ("new_month", [("2026-10", "fixture", ["第一版"]), ("2026-11", "next", ["新書"])]),
+            ("updated", [("2026-10", "fixture", ["第一版", "修訂"]), ("2026-11", "next", ["新書"])]),
+        ):
+            with self.subTest(label=label):
+                candidate = fixture_build(self.root / label, "", resources=resources)
+                self.release.operations.clear()
+                self.assertTrue(self.automatic(candidate))
+                self.assertEqual(V2_POINTER, [name for op, name in self.release.operations if op == "upload"][-1])
+                self.assertEqual((candidate / OUTPUT_MANIFEST).read_bytes(), self.release.assets[V2_POINTER][1])
+
+    def test_automatic_replacement_requires_unambiguous_official_dated_link(self):
+        publish(self.output, self.release)
+        candidate = fixture_build(self.root / "replacement", "",
+                                  resources=[("2026-10", "replacement", ["更新"])])
+        listed_url = "https://isbn.ncl.edu.tw/replacement.csv"
+        with patch("publish_index_v2.discover_sources", return_value=[]):
+            self.assert_rejected_without_writes(candidate, "replacement is unconfirmed")
+        with patch("publish_index_v2.discover_sources", return_value=[
+                    {"month": "2026-10", "identifier": listed_url, "url": listed_url}]) as discovery:
+            self.assertTrue(self.automatic(candidate))
+            discovery.assert_called_once_with()
+
+    def test_automatic_source_disappearance_without_replacement(self):
+        first = fixture_build(self.root / "two_sources", "", resources=[
+            ("2026-10", "a", ["書一"]), ("2026-10", "b", ["書二"]),
+        ])
+        publish(first, self.release)
+        candidate = fixture_build(self.root / "one_source", "", resources=[
+            ("2026-10", "a", ["書一", "書三"]),
+        ])
+        with patch("publish_index_v2.discover_sources", return_value=[]):
+            self.assert_rejected_without_writes(candidate, "replacement is unconfirmed")
+
+    def test_automatic_coverage_total_and_per_month_regression(self):
+        first = fixture_build(self.root / "prior", "", resources=[
+            ("2026-10", "earlier", ["甲", "乙"]), ("2026-11", "later", ["丙"]),
+        ])
+        publish(first, self.release)
+        cases = [
+            ("coverage", [("2026-10", "earlier", ["甲", "乙", "新書"])], "Coverage months are missing"),
+            ("total", [("2026-10", "earlier", ["甲"]), ("2026-11", "later", ["丙"])], "Total record count decreased"),
+            ("month", [("2026-10", "earlier", ["甲"]), ("2026-11", "later", ["丙", "新一", "新二"])],
+             "Existing month record count decreased"),
+        ]
+        for name, resources, reason in cases:
+            with self.subTest(name=name):
+                self.assert_rejected_without_writes(fixture_build(self.root / name, "", resources=resources), reason)
+
+    def test_automatic_same_content_different_binary_requires_review(self):
+        publish(self.output, self.release)
+        variant = self.root / "variant"
+        shutil.copytree(self.output, variant)
+        manifest = json.loads(self.body)
+        packed = gzip.compress((variant / manifest["sqlite_asset"]).read_bytes(), compresslevel=1, mtime=0)
+        old_name = manifest["data_asset"]
+        manifest.update(gzip_sha256=digest_bytes(packed), compressed_size=len(packed))
+        manifest["data_asset"] = data_asset_name(manifest["content_version"], manifest["gzip_sha256"])
+        self.assertNotEqual(old_name, manifest["data_asset"])
+        (variant / manifest["data_asset"]).write_bytes(packed)
+        (variant / OUTPUT_MANIFEST).write_text(json.dumps(manifest))
+        self.assert_rejected_without_writes(variant, "Same content version has different binary identity")
+
+    def test_automatic_rejects_unicode_change_unknown_pointer_and_missing_pointer(self):
+        self.assert_rejected_without_writes(self.output, "Current V2 pointer is absent")
+        self.release.seed(V2_POINTER, b"not a manifest")
+        self.assert_rejected_without_writes(self.output, "Current V2 manifest is invalid")
+        del self.release.assets[V2_POINTER]
+        publish(self.output, self.release)
+        self.seed_current({**self.manifest, "unicode_version": "99.0.0"})
+        self.assert_rejected_without_writes(self.output, "Unicode version changed")
+
+    def test_automatic_does_not_repair_missing_or_damaged_current_assets(self):
+        publish(self.output, self.release)
+        for asset in (self.archive, self.manifest["data_asset"]):
+            with self.subTest(asset=asset):
+                self.release.corrupt_readback = asset
+                self.assert_rejected_without_writes(self.output, "Remote asset verification failed")
+                self.release.corrupt_readback = None
+                original = self.release.assets.pop(asset)
+                self.assert_rejected_without_writes(self.output, "is absent")
+                self.release.assets[asset] = original
+
+    def test_automatic_holds_after_v1_rollback_manual_publish_still_recovers(self):
+        publish(self.output, self.release)
+        # A historical v1 database has the same schema but distinct raw layout and identity.
+        prior_output = self.root / "legacy-fixture"
+        with patch("build_index.RAW_LAYOUT_VERSION", 1):
+            source = self.root / "canonical.csv"
+            source.write_text("申請書名,作者,出版機構,預訂出版日,ISBN,頁數,作品語文,作品語文(其他),出版形式\n舊書,,書房,,,,,,\n", encoding="utf-8")
+            prior = build_index(prior_output, [{"month": "2026-09", "url": "https://isbn.ncl.edu.tw/legacy.csv",
+                                               "path": source, "sha256": digest_bytes(source.read_bytes())}])
+        body = (prior_output / OUTPUT_MANIFEST).read_bytes()
+        self.release.seed(prior["data_asset"], (prior_output / prior["data_asset"]).read_bytes())
+        self.release.seed(f"taiwan-new-books-manifest-{digest_bytes(body)}.json", body)
+        rollback(self.release, expected_sha256=digest_bytes(self.body), archive_sha256=digest_bytes(body))
+        self.assert_rejected_without_writes(self.output, "layout v1 rollback")
+        self.assertTrue(publish(self.output, self.release))
+
+    def test_candidate_archive_collision_blocks_gzip_upload(self):
+        publish(self.output, self.release)
+        candidate = fixture_build(self.root / "next_collision", "新版")
+        name = f"taiwan-new-books-manifest-{digest_bytes((candidate / OUTPUT_MANIFEST).read_bytes())}.json"
+        self.release.seed(name, b"collision")
+        self.assert_rejected_without_writes(candidate, "Remote asset verification failed")
+
+    def test_stale_checkout_or_main_stops_before_first_write(self):
+        publish(self.output, self.release)
+        output = fixture_build(self.root / "stale", "新版")
+        for local, remote in (("b", "a"), ("a", "b")):
+            with self.subTest(local=local, remote=remote):
+                self.release.operations.clear()
+                results = [CompletedProcess([], 0, stdout=local * 40 + "\n"),
+                           CompletedProcess([], 0, stdout=remote * 40 + "\trefs/heads/main\n")]
+                with patch("publish_index_v2.subprocess.run", side_effect=results):
+                    with self.assertRaisesRegex(PublicationError, "no longer current main"):
+                        publish(output, self.release, automatic_commit="a" * 40)
+                self.assertFalse(any(op in {"upload", "remove"} for op, _ in self.release.operations))
+
+    def test_public_readback_retries_without_writing_and_reports_unknown(self):
+        expected = self.release.seed(V2_POINTER, self.body)
+        response = Mock(status=200)
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        response.read.return_value = self.body
+        with patch("publish_index_v2.urlopen", side_effect=[
+                HTTPError("https://example.invalid", 404, "missing", None, None), response]) as download, \
+                patch("publish_index_v2.time.sleep"):
+            verify_public_pointer(self.release, expected, self.body)
+        self.assertEqual(2, download.call_count)
+        response.read.return_value = b"stale"
+        with patch("publish_index_v2.urlopen", return_value=response) as download, patch("publish_index_v2.time.sleep"):
+            with self.assertRaisesRegex(PublicationError, "unconfirmed"):
+                verify_public_pointer(self.release, expected, self.body)
+        self.assertEqual(3, download.call_count)
+        self.assertFalse(any(op in {"upload", "remove"} for op, _ in self.release.operations))
+
+    def test_actions_publication_context_fails_closed(self):
+        baseline = {"GITHUB_REPOSITORY": "sapling1107/PageKeep-Data", "GITHUB_REF": "refs/heads/main",
+                    "V2_PUBLICATION_ENABLED": "1", "GITHUB_EVENT_NAME": "workflow_dispatch",
+                    "MANUAL_PUBLISH_V2": "true"}
+        cases = {
+            "V2_PUBLICATION_ENABLED": (None, "", "0", "01", "1 ", "true"),
+            "GITHUB_REF": ("refs/heads/MAIN", "refs/tags/main", "refs/heads/other"),
+            "GITHUB_REPOSITORY": ("someone/PageKeep-Data",),
+            "GITHUB_EVENT_NAME": ("pull_request", "push", "schedule"),
+            "MANUAL_PUBLISH_V2": (None, "false", "", "1"),
+        }
+        for key, values in cases.items():
+            for value in values:
+                with self.subTest(key=key, value=value):
+                    env = dict(baseline)
+                    if value is None:
+                        env.pop(key)
+                    else:
+                        env[key] = value
+                    with patch.dict("os.environ", env, clear=True):
+                        with self.assertRaisesRegex(PublicationError, "does not authorize"):
+                            check_actions_publication()
+        for env in (baseline, {**baseline, "GITHUB_EVENT_NAME": "schedule", "EXPECTED_CRON": "17 2 5,15 * *",
+                               "MANUAL_PUBLISH_V2": ""}):
+            with patch.dict("os.environ", env, clear=True):
+                check_actions_publication()
 
     def test_failed_builder_leaves_no_publishable_output(self):
         failed = self.root / "failed"

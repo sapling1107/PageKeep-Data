@@ -26,21 +26,18 @@ necessarily each book's publication date. No covers or bookstore data are includ
 
 GitHub Release tag: `taiwan-new-books-index`.
 
-The Android entry point is the [stable manifest](https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest.json),
-available after the first successful publication. It names an immutable
-`taiwan-new-books-<content_version>-<gzip_sha256>.sqlite.gz` asset in this same public
-release. Existing manifests may continue to name the earlier
-`taiwan-new-books-<content_version>.sqlite.gz` form.
-Manifest archives are named
-`taiwan-new-books-manifest-<manifest_sha256>.json`.
+The current app uses the [V2 manifest](https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest-layout-v2.json).
+Earlier clients use the [Legacy manifest](https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest.json).
+Each names an immutable gzip within this public release.
 
-The workflow builds and fully validates first, uploads the immutable gzip, downloads
-it again to verify size/hash, archives manifests and verifies them, then updates
-`taiwan-new-books-manifest.json` **last**. Previous valid immutable assets are retained
-for rollback. Consumers must verify versions, sizes, hashes and SQLite before use.
-Local validation does not publish; GitHub Actions uses only this repository's normal
-`GITHUB_TOKEN`, with `contents: write`, to publish to itself. No PAT or cross-repository
-authentication is required.
+PageKeep-Data owns the scheduled build on the 5th and 15th at 02:17 UTC
+(10:17 Hong Kong and Taiwan), and is the only V2 publication repository.
+Manual dispatch defaults to build-only. Automatic V2 publication remains
+disabled until separately approved and `V2_PUBLICATION_ENABLED` is set to
+the string `1`. Publication validates the candidate and any current V2
+reference before writes and updates V2 last. Legacy assets are preserved.
+See [publishing and rollback](scripts/taiwan_new_books/README.md#scheduled-builds-and-v2-publication)
+for the two channels, approvals, and pause, drain and rollback procedure.
 
 ## Source data license and attribution
 

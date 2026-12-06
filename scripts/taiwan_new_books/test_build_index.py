@@ -710,22 +710,44 @@ class BuildIndexTest(unittest.TestCase):
         self.assertEqual(1, len(output.getvalue().splitlines()))
         self.assertIn("%25%0D%0A::warning::extra", output.getvalue())
 
-    def test_workflow_schedule_and_dispatch_are_build_only(self):
+    def test_workflow_schedule_manual_and_job_permissions(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build-taiwan-new-books-index.yml"
         text = workflow.read_text(encoding="utf-8")
-        self.assertIn("  schedule:", text)
-        self.assertIn("  workflow_dispatch:", text)
-        self.assertIn("permissions:\n  contents: read\n", text)
-        self.assertIn("persist-credentials: false", text)
-        self.assertEqual(["Check out repository", "Set up Python", "Run builder tests", "Build and validate index",
-                          "Save isolated validation output"],
-                         [line.split("- name: ", 1)[1] for line in text.splitlines() if "- name: " in line])
-        for forbidden in ("contents: write", "gh release", "github.token", "RELEASE_TAG", "--clobber", "publish_index_v2"):
+        header, jobs = text.split("\njobs:\n", 1)
+        build, rest = jobs.split("\n  validate-candidate:\n", 1)
+        verify, publish = rest.split("\n  publish:\n", 1)
+        for fragment in ('cron: "17 2 5,15 * *"', "workflow_dispatch:",
+                         "publish_v2:", "type: boolean", "default: false",
+                         "contents: read", "group: taiwan-new-books-index", "cancel-in-progress: false"):
+            self.assertIn(fragment, header)
+        for fragment in ("contents: read", "persist-credentials: false", 'python-version: "3.12"',
+                         "unittest discover", 'verify_runner.py --output-dir "$OUTPUT_DIR" --repeat',
+                         "seal-artifact", "steps.upload.outputs.artifact-id", "steps.seal.outputs.receipt_sha256"):
+            self.assertIn(fragment, build)
+        for job in (verify, publish):
+            for fragment in ("persist-credentials: false", "ref: ${{ github.sha }}",
+                             "artifact-ids: ${{ needs.build.outputs.artifact_id }}",
+                             "needs.build.outputs.python_version", "needs.build.outputs.receipt_sha256"):
+                self.assertIn(fragment, job)
+            for cross_run_input in ("github-token:", "run-id:", "repository:"):
+                self.assertNotIn(cross_run_input, job)
+        self.assertIn("contents: read", verify)
+        self.assertIn("publish_index_v2.py validate-artifact", verify)
+        self.assertNotIn("publish-automatic", verify)
+        self.assertIn("publish_index_v2.py publish-automatic", publish)
+        self.assertEqual(1, text.count("contents: write"))
+        self.assertEqual(1, text.count("GH_TOKEN:"))
+        self.assertNotIn("GH_TOKEN:", header + build + verify)
+        for fragment in ("needs: [build, validate-candidate]", "needs.build.result == 'success'",
+                         "needs.validate-candidate.result == 'success'",
+                         "github.repository == 'sapling1107/PageKeep-Data'",
+                         "github.ref == 'refs/heads/main'", "needs.build.outputs.exact_main == 'true'",
+                         "vars.V2_PUBLICATION_ENABLED == '1'",
+                         "github.event_name == 'schedule' && github.event.schedule == '17 2 5,15 * *'",
+                         "github.event_name == 'workflow_dispatch' && inputs.publish_v2 == true"):
+            self.assertIn(fragment, publish)
+        for forbidden in ("always()", "pull_request:", "pull_request_target:", "workflow_run:", "gh release", "--clobber"):
             self.assertNotIn(forbidden, text)
-        self.assertEqual([
-            'python3 -m unittest discover -s scripts/taiwan_new_books -p "test_*.py"',
-            'python3 scripts/taiwan_new_books/verify_runner.py --output-dir "$OUTPUT_DIR" --repeat',
-        ], [line.split("run: ", 1)[1] for line in text.splitlines() if "run: " in line])
 
 
 if __name__ == "__main__":

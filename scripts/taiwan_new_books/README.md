@@ -164,7 +164,7 @@ Default output directory: `build/taiwan-new-books-index/` (ignored build output)
 
 - `taiwan-new-books-<content_version>.sqlite`: local uncompressed artifact.
 - `taiwan-new-books-<content_version>-<gzip_sha256>.sqlite.gz`: immutable published data asset.
-- `taiwan-new-books-manifest.json`: stable manifest, replaced last.
+- `taiwan-new-books-manifest.json`: builder-local candidate manifest.
 
 Manifest fields include `format_version`, `sqlite_schema_version`,
 `normalization_version`, `builder_version`, `unicode_version`, `content_version`,
@@ -194,29 +194,51 @@ version/coverage, integer keys, layouts, extras shapes, all three search indexes
 source-row uniqueness, both hashes/sizes, and gzip-to-SQLite byte equality.
 Generated binaries/configs from validation are not committed.
 
-## Publishing and rollback
+## Scheduled builds and V2 publication
 
-GitHub Actions retains its manual trigger and twice-monthly schedule, pinned Python
-3.12, fixed Release tag `taiwan-new-books-index` and serialized publishing group.
-It runs the full Python suite and builds/validates before publication.
+PageKeep-Data is the only scheduled builder and publisher. The schedule is the
+5th and 15th at 02:17 UTC (10:17 Hong Kong and Taiwan). Manual dispatch defaults
+to build-only (`publish_v2: false`). Build and cross-job artifact validation use
+`contents: read`. Only the gated publication job uses `contents: write` with this
+repo's native `GITHUB_TOKEN`. Automatic publication is currently disabled. Future
+activation requires separate approval and the repository variable
+`V2_PUBLICATION_ENABLED` set to the string `1`.
 
-1. Compare content version and gzip hash with the published stable manifest.
-2. Upload the content-versioned gzip **without clobber** if absent.
-3. If it exists (including a rerun after interruption), reuse it only after
-   downloading and verifying its size/hash; verify newly uploaded bytes too.
-4. Archive and read back both the incoming and previous stable manifests as immutable
-   `taiwan-new-books-manifest-<manifest SHA-256>.json` for rollback.
-5. Publish/update the stable manifest **LAST**, in a separate command.
-6. Never delete previous data or archived manifests. Operators can restore a prior
-   archived manifest as the stable pointer without reuploading old data.
+The build compares every CSV occurrence to SQLite and repeats on the same
+snapshot. The validator downloads the explicit artifact ID from the same run
+and verifies its attempt, commit, manifest, gzip and bounded SQLite extraction.
+The publisher verifies those files again. The two receiving jobs validate
+the delivered database without re-reading the original CSVs.
 
-No multi-file atomic Release transaction is assumed. Failure before step 5 leaves
-an existing stable manifest untouched; an orphan new data asset is harmless.
-GitHub's stable-manifest clobber itself can temporarily remove that manifest if
-upload fails: clients must retain the last valid downloaded index and retry later.
-The pointer never references a not-yet-uploaded asset. Local validation does not publish
-anything. Consumers must reject unsupported
-versions or hash/size mismatches and preserve its previous validated index.
+The publisher reads only the existing V2 pointer for comparison and verifies
+its immutable archive and gzip. Equal content and binary identities are a
+zero-write no-op, including timestamp-only changes. A different binary for
+the same content, a Unicode change, missing coverage or unconfirmed source
+replacement, lower total or per-month counts, any conflict, and missing,
+invalid or v1 rollback pointers stop for review. New vetted data is published
+gzip first, archive second and V2 pointer last. Assets are read back before
+they are referenced. Only the observed V2 pointer ID can be replaced. The
+legacy endpoint, previous gzip files and archives are retained.
+
+## Pausing and guarded rollback
+
+1. Set `V2_PUBLICATION_ENABLED` to a value other than `1` or remove it, then drain
+   queued and running publishers before operating on the release. Changing the
+   variable does not stop a publisher already in progress. In an emergency, disable
+   the workflow to prevent new runs. Coordinate with every local CLI operator.
+2. Verify the observed V2 pointer hash and exact target archive hash. Review the
+   archived manifest and referenced gzip before invoking the guarded operation.
+   The `rollback --expected-sha256 <current-v2-sha256> --archive-sha256 <archive-sha256>`
+   command changes only V2. The `publish --output-dir <reviewed-build>` command remains
+   the explicit manual operation for initialization or reviewed recovery.
+3. Re-download and verify V2 and its public gzip, then confirm Legacy is unchanged.
+   Leave automatic publication paused until recovery is reviewed and approved.
+
+The fixed Actions concurrency group serializes this repo's workflows only.
+The pointer delete/upload has a brief visibility gap. If upload fails and the
+V2 slot is confirmed empty, the tool can restore the exact prior bytes without
+clobbering. An unconfirmed state calls for investigation. For CDN lag, inspect
+API asset identity and retry public reads without repeating the write.
 
 ## Verified 20-month corpus and actual sizes
 
@@ -277,15 +299,10 @@ SQLite, gzip and manifests stay in ignored `build/`; they are not source files.
 
 ## Public hosting
 
-This repository publishes to its own GitHub Release using the workflow's local
-`github.token` (`GH_TOKEN`) with only `contents: write`; `GH_REPO` is explicitly
-`${{ github.repository }}`. No PAT, cross-repository token or private repository is
-required. The release tag is `taiwan-new-books-index`.
+Both endpoints use the same public `taiwan-new-books-index` release:
 
-Canonical stable manifest (available after a successful publication):
+- V2: <https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest-layout-v2.json>
+- Legacy: <https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest.json>
 
-<https://github.com/sapling1107/PageKeep-Data/releases/download/taiwan-new-books-index/taiwan-new-books-manifest.json>
-
-Append only the validated manifest's `data_asset` filename to that same release
-base to download the immutable gzip. Do not use a private application repository's
-Release URL. The stable manifest is published last and previous assets are retained.
+Append the validated `data_asset` filename to the release's download base. The
+V2 publisher never operates on the Legacy pointer or the private app repository.

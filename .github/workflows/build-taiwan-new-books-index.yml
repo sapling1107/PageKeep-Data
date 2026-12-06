@@ -2,6 +2,11 @@ name: Build Taiwan New Books index
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_v2:
+        description: Publish to V2 if publication is enabled and all checks pass
+        type: boolean
+        default: false
   schedule:
     - cron: "17 2 5,15 * *"
 
@@ -14,9 +19,16 @@ concurrency:
 
 jobs:
   build:
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     env:
       OUTPUT_DIR: build/taiwan-new-books-index
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      receipt_sha256: ${{ steps.seal.outputs.receipt_sha256 }}
+      python_version: ${{ steps.seal.outputs.python_version }}
+      exact_main: ${{ steps.seal.outputs.exact_main }}
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -34,14 +46,100 @@ jobs:
       - name: Build and validate index
         run: python3 scripts/taiwan_new_books/verify_runner.py --output-dir "$OUTPUT_DIR" --repeat
 
+      - name: Bind candidate to this build attempt
+        id: seal
+        run: python3 scripts/taiwan_new_books/publish_index_v2.py seal-artifact --output-dir "$OUTPUT_DIR" >> "$GITHUB_OUTPUT"
+
       - name: Save isolated validation output
+        id: upload
         uses: actions/upload-artifact@v4
         with:
-          name: taiwan-index-build-validation
+          name: taiwan-index-build-validation-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            build/taiwan-new-books-index/artifact-identity.json
             build/taiwan-new-books-index/runner-validation.json
             build/taiwan-new-books-index/taiwan-new-books-manifest.json
             build/taiwan-new-books-index/*.sqlite.gz
           if-no-files-found: error
           retention-days: 14
           compression-level: 0
+
+  validate-candidate:
+    needs: build
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    env:
+      BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      BUILD_RECEIPT_SHA256: ${{ needs.build.outputs.receipt_sha256 }}
+    steps:
+      - name: Check out candidate commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up build Python patch
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ needs.build.outputs.python_version }}
+
+      - name: Require artifact ID
+        run: test -n "$BUILD_ARTIFACT_ID"
+
+      - name: Download this run's candidate by ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/taiwan-index-candidate
+
+      - name: Revalidate candidate without release writes
+        run: python3 scripts/taiwan_new_books/publish_index_v2.py validate-artifact --artifact-dir "$RUNNER_TEMP/taiwan-index-candidate"
+
+  publish:
+    needs: [build, validate-candidate]
+    if: >-
+      ${{ needs.build.result == 'success' &&
+          needs.validate-candidate.result == 'success' &&
+          github.repository == 'sapling1107/PageKeep-Data' &&
+          github.ref == 'refs/heads/main' &&
+          needs.build.outputs.exact_main == 'true' &&
+          vars.V2_PUBLICATION_ENABLED == '1' &&
+          ((github.event_name == 'schedule' && github.event.schedule == '17 2 5,15 * *') ||
+           (github.event_name == 'workflow_dispatch' && inputs.publish_v2 == true)) }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    env:
+      BUILD_ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+      BUILD_RECEIPT_SHA256: ${{ needs.build.outputs.receipt_sha256 }}
+    steps:
+      - name: Check out candidate commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up build Python patch
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: ${{ needs.build.outputs.python_version }}
+
+      - name: Require artifact ID
+        run: test -n "$BUILD_ARTIFACT_ID"
+
+      - name: Download this run's candidate by ID
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/taiwan-index-candidate
+
+      - name: Revalidate and apply guarded V2 publication policy
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V2_PUBLICATION_ENABLED: ${{ vars.V2_PUBLICATION_ENABLED }}
+          EXPECTED_CRON: ${{ github.event.schedule }}
+          MANUAL_PUBLISH_V2: ${{ inputs.publish_v2 }}
+        run: python3 scripts/taiwan_new_books/publish_index_v2.py publish-automatic --artifact-dir "$RUNNER_TEMP/taiwan-index-candidate"
