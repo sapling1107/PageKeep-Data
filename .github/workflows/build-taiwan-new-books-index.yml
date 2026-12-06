@@ -32,4 +32,16 @@ jobs:
         run: python3 -m unittest discover -s scripts/taiwan_new_books -p "test_*.py"
 
       - name: Build and validate index
-        run: python3 scripts/taiwan_new_books/build_index.py --output-dir "$OUTPUT_DIR"
+        run: python3 scripts/taiwan_new_books/verify_runner.py --output-dir "$OUTPUT_DIR" --repeat
+
+      - name: Save isolated validation output
+        uses: actions/upload-artifact@v4
+        with:
+          name: taiwan-index-build-validation
+          path: |
+            build/taiwan-new-books-index/runner-validation.json
+            build/taiwan-new-books-index/taiwan-new-books-manifest.json
+            build/taiwan-new-books-index/*.sqlite.gz
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0

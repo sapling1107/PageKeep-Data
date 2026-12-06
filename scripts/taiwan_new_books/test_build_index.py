@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from verify_index import compare_v2_rows, verify_index
+from verify_runner import validate_runner
 
 from build_index import (
     APPLICATION_ID, FORMAT_VERSION, NORMALIZATION_VERSION, OUTPUT_MANIFEST, SQLITE_SCHEMA_VERSION,
@@ -509,6 +510,17 @@ class BuildIndexTest(unittest.TestCase):
         config.write_text(json.dumps({"sources": [{**a, "path": a["path"].name}]}), encoding="utf-8")
         self.assertEqual(a["path"], load_sources_config(config)[0]["path"])
 
+    def test_runner_report_verifies_repeated_build_from_pinned_snapshot(self):
+        resource = self.source()
+        report = validate_runner(self.root / "runner", [resource], repeat=True)
+        self.assertEqual("identical", report["same_snapshot_rebuild"])
+        self.assertEqual(1, report["raw_layout_count"])
+        self.assertEqual(1, report["source_count"])
+        self.assertEqual([resource["month"]], report["coverage_months"])
+        self.assertEqual(resource["sha256"], report["sources"][0]["sha256"])
+        self.assertEqual({"rows_checked": 1, "mismatch_count": 0, "sources_checked": 1}, report["source_round_trip"])
+        self.assertEqual({"python", "unicode", "sqlite", "zlib_compile", "zlib_runtime"}, report["runtime"].keys())
+
     def test_workflow_schedule_and_dispatch_are_build_only(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build-taiwan-new-books-index.yml"
         text = workflow.read_text(encoding="utf-8")
@@ -516,13 +528,14 @@ class BuildIndexTest(unittest.TestCase):
         self.assertIn("  workflow_dispatch:", text)
         self.assertIn("permissions:\n  contents: read\n", text)
         self.assertIn("persist-credentials: false", text)
-        self.assertEqual(["Check out repository", "Set up Python", "Run builder tests", "Build and validate index"],
+        self.assertEqual(["Check out repository", "Set up Python", "Run builder tests", "Build and validate index",
+                          "Save isolated validation output"],
                          [line.split("- name: ", 1)[1] for line in text.splitlines() if "- name: " in line])
-        for forbidden in ("contents: write", "gh release", "github.token", "RELEASE_TAG", "--clobber"):
+        for forbidden in ("contents: write", "gh release", "github.token", "RELEASE_TAG", "--clobber", "publish_index_v2"):
             self.assertNotIn(forbidden, text)
         self.assertEqual([
             'python3 -m unittest discover -s scripts/taiwan_new_books -p "test_*.py"',
-            'python3 scripts/taiwan_new_books/build_index.py --output-dir "$OUTPUT_DIR"',
+            'python3 scripts/taiwan_new_books/verify_runner.py --output-dir "$OUTPUT_DIR" --repeat',
         ], [line.split("run: ", 1)[1] for line in text.splitlines() if "run: " in line])
 
 
