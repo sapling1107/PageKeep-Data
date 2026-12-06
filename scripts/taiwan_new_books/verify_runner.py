@@ -1,8 +1,8 @@
 """Build from one runner-local snapshot and report input, runtime and output identity."""
-import argparse
 import json
 from contextlib import closing
 from pathlib import Path
+import os
 import platform
 import sqlite3
 import tempfile
@@ -13,15 +13,18 @@ from build_index import (
     BuildError, build_index, digest_bytes, discover_sources, request_bytes, source_identity, timestamp,
 )
 
+from diagnostics import SafeArgumentParser, diagnostic, failure, report_failure, safe_asset, safe_hash, safe_identifier, safe_url
 
 def snapshot_sources(directory: Path) -> list[dict]:
     resources = []
     for index, source in enumerate(discover_sources()):
-        body, last_modified, _ = request_bytes(source["url"])
+        response = {}
+        body, last_modified, _ = request_bytes(source["url"], month=source["month"], response_details=response)
         path = directory / f"{index}.csv"
         path.write_bytes(body)
         resources.append({**source, "path": str(path), "sha256": digest_bytes(body),
-                          "last_modified": last_modified, "retrieved_at": timestamp()})
+                          "last_modified": last_modified, "retrieved_at": timestamp(),
+                          "_content_type": response.get("content_type")})
     return resources
 
 
@@ -33,8 +36,16 @@ def validate_runner(output: Path, resources: list[dict], *, repeat: bool) -> dic
     if repeat:
         with tempfile.TemporaryDirectory(prefix="taiwan-index-repeat-") as temporary:
             second = build_index(Path(temporary), resources, built_at=built_at)
-            if any(second[key] != manifest[key] for key in binary_identity):
-                raise BuildError("Repeated build from the same pinned snapshot changed asset identity")
+            differences = {}
+            for key in binary_identity:
+                if second[key] != manifest[key]:
+                    redact = safe_asset if key in {"data_asset", "sqlite_asset"} else safe_hash
+                    expected, actual = manifest[key], second[key]
+                    differences[key] = {"expected": expected if type(expected) is int else redact(expected),
+                                        "actual": actual if type(actual) is int else redact(actual)}
+            if differences:
+                raise BuildError(diagnostic("runner.repeat", "Repeated build changed asset identity",
+                                            differences=differences))
 
     with closing(sqlite3.connect((output / manifest["sqlite_asset"]).resolve().as_uri()
                                  + "?mode=ro&immutable=1", uri=True)) as connection:
@@ -55,17 +66,32 @@ def validate_runner(output: Path, resources: list[dict], *, repeat: bool) -> dic
     return report
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
+def main() -> int:
+    parser = SafeArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--repeat", action="store_true")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="taiwan-index-live-") as temporary:
-        report = validate_runner(args.output_dir, snapshot_sources(Path(temporary)), repeat=args.repeat)
-    text = json.dumps(report, ensure_ascii=False, indent=2)
-    (args.output_dir / "runner-validation.json").write_text(text + "\n", encoding="utf-8")
-    print(text)
+    stage = "runner.snapshot"
+    try:
+        with tempfile.TemporaryDirectory(prefix="taiwan-index-live-") as temporary:
+            resources = snapshot_sources(Path(temporary))
+            stage = "runner.build"
+            report = validate_runner(args.output_dir, resources, repeat=args.repeat)
+        stage = "runner.report"
+        text = json.dumps(report, ensure_ascii=False, indent=2)
+        (args.output_dir / "runner-validation.json").write_text(text + "\n", encoding="utf-8")
+        log_sources = [{**source, "url": safe_url(source["url"]),
+                        "identifier": safe_identifier(source["identifier"], source["url"])}
+                       for source in report["sources"]]
+        print(json.dumps({**report, "sources": log_sources}, ensure_ascii=False, indent=2))
+    except (BuildError, OSError, ValueError, sqlite3.Error, zlib.error, EOFError, KeyError, TypeError) as error:
+        report_failure(failure(error, stage), actions=os.environ.get("GITHUB_ACTIONS") == "true")
+        return 1
+    except Exception as error:
+        report_failure(failure(error, stage, internal=True), actions=os.environ.get("GITHUB_ACTIONS") == "true")
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

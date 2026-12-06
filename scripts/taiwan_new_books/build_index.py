@@ -2,8 +2,8 @@
 """Build a standalone, provenance-preserving NCL pre-publication index."""
 from __future__ import annotations
 
-import argparse
 import csv
+from collections import Counter
 from contextlib import closing
 import gzip
 import hashlib
@@ -16,11 +16,17 @@ import sqlite3
 import ssl
 import tempfile
 import unicodedata
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from html.parser import HTMLParser
 from pathlib import Path
+
+from diagnostics import (
+    SafeArgumentParser, diagnostic, exception_type, failure, report_failure, safe_asset, safe_hash, safe_identifier,
+    safe_media_type, safe_url,
+)
 
 DATASET_NAME = "臺灣出版新書預告書訊"
 SOURCE_PAGE = (
@@ -69,6 +75,18 @@ class BuildError(RuntimeError):
     """Invalid source or generated artifact; fail before publication."""
 
 
+def number(value):
+    return value if type(value) is int and value.bit_length() <= 64 else None
+
+
+def safe_version(value):
+    if type(value) is int:
+        return number(value)
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){0,2}", value):
+        return value
+    return "<invalid version>"
+
+
 def canonical(value: object) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -85,16 +103,18 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def validate_official_url(url: str) -> str:
+def validate_official_url(url: str, *, stage: str = "source.fetch", month: str | None = None) -> str:
     parsed = urllib.parse.urlparse(url)
     if (parsed.scheme != "https" or parsed.hostname not in OFFICIAL_HOSTS
             or parsed.username or parsed.password or parsed.port not in (None, 443)):
-        raise BuildError(f"Not an allowlisted official HTTPS URL: {url}")
+        raise BuildError(diagnostic(stage, "Not an allowlisted official HTTPS URL", month=month, url=safe_url(url)))
     return url
 
 
-def request_bytes(url: str, timeout: int = 60) -> tuple[bytes, str | None, str | None]:
-    validate_official_url(url)
+def request_bytes(url: str, timeout: int = 60, *, stage: str = "source.fetch",
+                  month: str | None = None, response_details: dict | None = None) -> tuple[bytes, str | None, str | None]:
+    validate_official_url(url, stage=stage, month=month)
+    location = {"month": month, "url": safe_url(url)}
     context = ssl.create_default_context()
     # Preserve normal CA and hostname validation; match Python 3.12's NCL chain compatibility.
     if hasattr(ssl, "VERIFY_X509_STRICT"):
@@ -102,20 +122,29 @@ def request_bytes(url: str, timeout: int = 60) -> tuple[bytes, str | None, str |
 
     class OfficialRedirects(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
-            validate_official_url(newurl)
+            validate_official_url(newurl, stage=stage, month=month)
             return super().redirect_request(req, fp, code, msg, headers, newurl)
 
     opener = urllib.request.build_opener(OfficialRedirects(), urllib.request.HTTPSHandler(context=context))
     try:
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         with opener.open(request, timeout=timeout) as response:
+            media_type = safe_media_type(response.headers.get_content_type())
             if response.status != 200:
-                raise BuildError(f"HTTP {response.status} downloading {url}")
+                raise BuildError(diagnostic(stage, "http_error", status=response.status, content_type=media_type, **location))
+            if response_details is not None:
+                response_details["content_type"] = media_type
             return response.read(), response.headers.get("Last-Modified"), response.headers.get_content_charset()
     except BuildError:
         raise
+    except urllib.error.HTTPError as error:
+        with error:
+            media_type = safe_media_type(error.headers.get_content_type()) if error.headers is not None else None
+            raise BuildError(diagnostic(stage, "http_error", status=error.code, content_type=media_type, **location)) from error
     except Exception as error:
-        raise BuildError(f"Unable to download {url}: {type(error).__name__}") from error
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        reason = "timeout" if isinstance(cause, TimeoutError) else "transport_failure"
+        raise BuildError(diagnostic(stage, reason, exception=exception_type(error), **location)) from error
 
 
 class MonthlyCsvParser(HTMLParser):
@@ -153,14 +182,19 @@ class MonthlyCsvParser(HTMLParser):
 
 
 def discover_sources(source_page: str = SOURCE_PAGE) -> list[dict]:
-    body, _, charset = request_bytes(source_page)
+    response = {}
+    body, _, charset = request_bytes(source_page, stage="listing.fetch", response_details=response)
+    location = {"url": safe_url(source_page), "size": len(body), "sha256": digest_bytes(body), **response}
     try:
         parser = MonthlyCsvParser(source_page)
         parser.feed(body.decode(charset or "utf-8-sig"))
     except (UnicodeDecodeError, LookupError) as error:
-        raise BuildError("Official source listing cannot be decoded") from error
+        raise BuildError(diagnostic("listing.decode", "Official source listing cannot be decoded",
+                                    exception=exception_type(error), byte_offset=getattr(error, "start", None),
+                                    **location)) from error
     if not parser.links:
-        raise BuildError("No explicit dated official CSV links found; no historical URL guessing")
+        raise BuildError(diagnostic("listing.discovery", "No explicit dated official CSV links found",
+                                    source_count=0, **location))
     return [{"month": month, "url": url, "identifier": url} for month, url in sorted(parser.links)]
 
 
@@ -240,53 +274,90 @@ def load_sources_config(path: Path) -> list[dict]:
                 resource["path"] = path.parent / resource["path"]
         return resources
     except (ValueError, KeyError, TypeError) as error:
-        raise BuildError("Invalid sources config; expected a sources array") from error
+        raise BuildError(diagnostic("source.config", "Invalid sources config; expected a sources array")) from error
 
 
-def has_required_headers(headers: set[str], layout_version: int) -> bool:
+def header_violations(headers: set[str], layout_version: int) -> tuple[set[str], str | None]:
+    missing = REQUIRED_HEADERS - headers
     if layout_version == 1:
-        return REQUIRED_HEADERS.issubset(headers) and PUBLISHER_HEADER in headers
-    return REQUIRED_HEADERS.issubset(headers) and len(PUBLISHER_HEADERS & headers) == 1
+        return missing | ({PUBLISHER_HEADER} - headers), None
+    publisher_count = len(PUBLISHER_HEADERS & headers)
+    return missing, {0: "neither_present", 2: "both_present"}.get(publisher_count)
+
+
+OFFICIAL_HEADER_LABELS = set(RAW_HEADER_TO_COLUMN[2]) | {
+    "", "標題", "0-3歲嬰幼兒圖書分齡主題詞", "3-6歲幼兒圖書分齡主題詞", "適讀對象", "分級註記", "分類號",
+    "開數", "得獎紀錄", "資料類型", "常用分類", "建議上架分類", "圖書主題", "是否為翻譯書",
+    "是否為引進版權著作", "定價", "關鍵字", "出版機構類型",
+}
+
+
+def known_headers(names) -> list[str]:
+    # A headerless CSV may start with a full book record. Only report recognized labels.
+    return [name for name in names if name in OFFICIAL_HEADER_LABELS][:32]
+
+
+def header_details(headers: list[str], version: int, missing: set[str], publisher_issue: str | None) -> dict:
+    duplicates = [name for name, count in Counter(headers).items() if count > 1]
+    recognized = known_headers(headers)
+    return {"layout_version": version, "column_count": len(headers), "actual_headers": recognized,
+            "withheld_header_count": len(headers) - len(recognized), "missing_headers": sorted(missing),
+            "duplicate_headers": known_headers(duplicates), "duplicate_header_count": len(duplicates),
+            "publisher_headers": sorted(PUBLISHER_HEADERS.intersection(headers)),
+            "publisher_issue": publisher_issue}
 
 
 def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
     if not resources:
-        raise BuildError("At least one explicit source is required")
+        raise BuildError(diagnostic("source.validate", "At least one explicit source is required"))
     sources, books, seen = [], [], set()
     for resource in resources:
         month = resource.get("month", "")
         if not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", month):
-            raise BuildError("Each source requires an explicit YYYY-MM resource month")
-        url = validate_official_url(resource.get("url", ""))
+            raise BuildError(diagnostic("source.validate", "Each source requires an explicit YYYY-MM resource month"))
+        url = validate_official_url(resource.get("url", ""), month=month)
+        response = {"content_type": safe_media_type(resource.get("_content_type"))}
         identifier = resource.get("identifier", url)
         if not isinstance(identifier, str) or not identifier.strip():
-            raise BuildError("Source identifier must be non-empty text")
+            raise BuildError(diagnostic("source.validate", "Source identifier must be non-empty text"))
         if "path" in resource:
             if not re.fullmatch(r"[0-9a-f]{64}", resource.get("sha256", "")):
-                raise BuildError("Local source files require a pinned SHA-256")
-            body = Path(resource["path"]).read_bytes()
+                raise BuildError(diagnostic("source.validate", "Local source files require a pinned SHA-256"))
+            try:
+                body = Path(resource["path"]).read_bytes()
+            except OSError as error:
+                raise BuildError(diagnostic("source.fetch", "Cannot read pinned input", month=month,
+                                            url=safe_url(url), exception=exception_type(error))) from error
             retrieved_at, last_modified = resource.get("retrieved_at"), resource.get("last_modified")
         else:
-            body, last_modified, _ = request_bytes(url)
+            body, last_modified, _ = request_bytes(url, month=month, response_details=response)
             retrieved_at = timestamp()
         digest = digest_bytes(body)
+        location = {"month": month, "url": safe_url(url), "source_sha256": digest, "source_size": len(body)}
         if resource.get("sha256") and resource["sha256"] != digest:
-            raise BuildError(f"Source SHA-256 mismatch: {identifier}")
+            raise BuildError(diagnostic("source.checksum", "Source SHA-256 mismatch",
+                                        identifier=safe_identifier(identifier, url),
+                                        expected_sha256=safe_hash(resource["sha256"]), actual_sha256=digest, **location))
         descriptor = {"month": month, "identifier": identifier, "url": url, "sha256": digest}
         source_key = digest_bytes(canonical(descriptor).encode())
         if source_key in seen:
-            raise BuildError("Duplicate source resource; list each resource once")
+            raise BuildError(diagnostic("source.validate", "Duplicate source resource; list each resource once"))
         seen.add(source_key)
         source = {**descriptor, "source_key": source_key, "retrieved_at": retrieved_at,
                   "last_modified": last_modified, "record_count": 0}
+        row_number = 0
         try:
             if not body or b"<html" in body[:1024].lower() or b"<!doctype html" in body[:1024].lower():
-                raise BuildError("Empty or HTML source instead of CSV")
+                reason = "empty_response" if not body else "html_response"
+                raise BuildError(diagnostic("source.decode", reason, **response, **location))
             reader = csv.reader(io.StringIO(body.decode("utf-8-sig"), newline=""), strict=True)
             headers = next(reader, [])
+            row_number = 1
             header_set = set(headers)
-            if len(headers) != len(header_set) or not has_required_headers(header_set, RAW_LAYOUT_VERSION):
-                raise BuildError(f"Missing/duplicate CSV headers; unexpected schema: {month} {url}")
+            missing, publisher_issue = header_violations(header_set, RAW_LAYOUT_VERSION)
+            if len(headers) != len(header_set) or missing or publisher_issue:
+                raise BuildError(diagnostic("source.header", "Missing/duplicate CSV headers; unexpected schema",
+                                            **location, **header_details(headers, RAW_LAYOUT_VERSION, missing, publisher_issue)))
             fixed_headers = {key: column for key, column in RAW_HEADER_TO_COLUMN[RAW_LAYOUT_VERSION].items()
                              if key in header_set}
             empty_fields = dict.fromkeys(RAW_FIELDS, "")
@@ -294,10 +365,13 @@ def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
                 if not values or all(not v.strip() for v in values):
                     continue
                 if len(values) != len(headers):
-                    raise BuildError(f"CSV row {row_number} has wrong column count")
+                    raise BuildError(diagnostic("source.row", "wrong column count", ordinal=row_number,
+                                                physical_line=reader.line_num, expected_columns=len(headers),
+                                                actual_columns=len(values), **location))
                 raw = dict(zip(headers, values))
                 if not raw["申請書名"].strip():
-                    raise BuildError(f"CSV row {row_number} has blank title")
+                    raise BuildError(diagnostic("source.row", "blank title", ordinal=row_number,
+                                                physical_line=reader.line_num, **location))
                 isbn10, isbn13, normalized = parse_isbns(raw["ISBN"])
                 books.append({"source_key": source_key, "source_row": row_number, "_raw_record": raw,
                               **empty_fields, **{column: raw[key] for key, column in fixed_headers.items()},
@@ -307,10 +381,16 @@ def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
                               "normalized_title": normalize_text(raw["申請書名"]),
                               "normalized_author": normalize_text(raw["作者"])})
                 source["record_count"] += 1
-        except (UnicodeDecodeError, csv.Error) as error:
-            raise BuildError(f"Invalid UTF-8 CSV: {identifier}") from error
+        except UnicodeDecodeError as error:
+            # utf-8-sig reports offsets after removing the optional BOM.
+            offset = error.start + (3 if body.startswith(b"\xef\xbb\xbf") else 0)
+            raise BuildError(diagnostic("source.decode", "Invalid UTF-8 CSV", byte_offset=offset,
+                                        encoding="utf-8-sig", **location)) from error
+        except csv.Error as error:
+            raise BuildError(diagnostic("source.parse", "Invalid CSV syntax", ordinal=row_number + 1,
+                                        physical_line=reader.line_num, **location)) from error
         if not source["record_count"]:
-            raise BuildError(f"Source contains no records: {identifier}")
+            raise BuildError(diagnostic("source.row", "Source contains no records", **location))
         sources.append(source)
     sources.sort(key=lambda s: (s["month"], s["identifier"], s["url"], s["sha256"]))
     books.sort(key=lambda b: (b["source_key"], b["source_row"]))
@@ -331,7 +411,7 @@ def content_version(sources: list[dict]) -> str:
 
 def data_asset_name(version: str, gzip_sha256: str) -> str:
     if not re.fullmatch(r"[0-9a-f]{64}", version) or not re.fullmatch(r"[0-9a-f]{64}", gzip_sha256):
-        raise BuildError("Invalid content or gzip SHA-256 for asset filename")
+        raise BuildError(diagnostic("output.manifest", "Invalid content or gzip SHA-256 for asset filename"))
     return f"taiwan-new-books-{version}-{gzip_sha256}.sqlite.gz"
 
 
@@ -342,12 +422,24 @@ def coverage(sources: list[dict]) -> dict:
 
 
 def decode_layout(layout: dict) -> list[str]:
-    keys = json.loads(layout["keys_json"])
     version = layout["layout_version"]
-    if (type(version) is not int or version not in RAW_HEADER_TO_COLUMN or not isinstance(keys, list)
-            or not all(isinstance(key, str) for key in keys) or keys != sorted(set(keys))
-            or not has_required_headers(set(keys), version)):
-        raise BuildError("Invalid raw layout")
+    location = {"layout_id": number(layout.get("id")), "actual_version": number(version)}
+    try:
+        keys = json.loads(layout["keys_json"])
+    except (ValueError, TypeError) as error:
+        raise BuildError(diagnostic("layout.decode", "Invalid raw layout", rule="keys_json", **location)) from error
+    if type(version) is not int or version not in RAW_HEADER_TO_COLUMN:
+        raise BuildError(diagnostic("layout.decode", "Invalid raw layout", rule="unsupported_version",
+                                    allowed_versions=sorted(RAW_HEADER_TO_COLUMN), **location))
+    if not isinstance(keys, list) or not all(isinstance(key, str) for key in keys):
+        raise BuildError(diagnostic("layout.decode", "Invalid raw layout", rule="keys_must_be_strings", **location))
+    if keys != sorted(set(keys)):
+        raise BuildError(diagnostic("layout.decode", "Invalid raw layout", rule="keys_must_be_sorted_and_unique",
+                                    **location))
+    missing, publisher_issue = header_violations(set(keys), version)
+    if missing or publisher_issue:
+        raise BuildError(diagnostic("layout.decode", "Invalid raw layout", rule="required_headers", **location,
+                                    **header_details(keys, version, missing, publisher_issue)))
     return keys
 
 
@@ -361,13 +453,17 @@ def reconstruct_raw_record(book: dict, layout: dict, extras: str | list | None =
     extra_keys = [key for key in keys if key not in header_to_column]
     if (not isinstance(values, list) or len(values) != len(extra_keys)
             or not all(isinstance(value, str) for value in values)):
-        raise BuildError("Invalid raw extras positional array")
+        raise BuildError(diagnostic("layout.reconstruct", "Invalid raw extras positional array",
+                                    layout_id=number(layout.get("id")), ordinal=number(book.get("source_row")),
+                                    expected_count=len(extra_keys), actual_count=len(values) if isinstance(values, list) else None))
     raw = dict(zip(extra_keys, values))
     for key in keys:
         if key in header_to_column:
             value = book[header_to_column[key]]
             if not isinstance(value, str):
-                raise BuildError("Mapped raw value is not text")
+                raise BuildError(diagnostic("layout.reconstruct", "Mapped raw value is not text",
+                                            layout_id=number(layout.get("id")), ordinal=number(book.get("source_row")),
+                                            field=key))
             raw[key] = value
     return raw
 
@@ -384,26 +480,45 @@ def verify_source_rows(connection: sqlite3.Connection, books: list[dict]) -> dic
     layouts = {row[0]: {"id": row[0], "layout_version": row[1], "keys_json": row[2]}
                for row in connection.execute("SELECT id,layout_version,keys_json FROM raw_layouts")}
     sources = dict(connection.execute("SELECT id,source_key FROM sources"))
+
+    def context(book: dict, source_id=None) -> dict:
+        key = book.get("source_key") if source_id is None else sources.get(source_id)
+        source = connection.execute("SELECT month,url,sha256 FROM sources WHERE source_key=?", (key,)).fetchone()
+        fields = {"source_key": safe_hash(key), "ordinal": number(book.get("source_row"))}
+        if source is not None:
+            month, url, digest = source
+            fields.update(month=month if isinstance(month, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}", month) else None,
+                          url=safe_url(url), source_sha256=safe_hash(digest))
+        return fields
+
     cursor = connection.execute("SELECT * FROM books ORDER BY id")
     names = [column[0] for column in cursor.description]
     checked = 0
     for expected in books:
         row = cursor.fetchone()
         if row is None:
-            raise BuildError(f"Missing occurrence at expected row {checked + 1}")
+            raise BuildError(diagnostic("round_trip", "Missing occurrence", output_row=checked + 1, **context(expected)))
         actual = dict(zip(names, row))
         if (sources.get(actual["source_id"]) != expected["source_key"]
                 or actual["source_row"] != expected["source_row"]):
-            raise BuildError(f"Provenance mismatch at built row {actual['id']}")
+            observed = context(actual, actual["source_id"])
+            raise BuildError(diagnostic("round_trip", "Provenance mismatch", output_row=number(actual["id"]),
+                                        actual_source_key=observed["source_key"], actual_ordinal=observed["ordinal"],
+                                        observed_month=observed.get("month"), observed_source_sha256=observed.get("source_sha256"),
+                                        **context(expected)))
         raw = reconstruct_raw_record(actual, layouts[actual["raw_layout_id"]])
         if canonical(raw) != canonical(expected["_raw_record"]):
             fields = sorted(key for key in raw.keys() | expected["_raw_record"].keys()
                             if key not in raw or key not in expected["_raw_record"]
                             or raw[key] != expected["_raw_record"][key])
-            raise BuildError(f"Raw round-trip mismatch at source row {actual['source_row']}; fields={fields}")
+            raise BuildError(diagnostic("round_trip", "Raw round-trip mismatch", fields=known_headers(fields),
+                                        field_count=len(fields), **context(expected)))
         checked += 1
-    if cursor.fetchone() is not None:
-        raise BuildError("Unexpected extra source occurrence")
+    extra = cursor.fetchone()
+    if extra is not None:
+        actual = dict(zip(names, extra))
+        raise BuildError(diagnostic("round_trip", "Unexpected extra source occurrence",
+                                    output_row=number(actual["id"]), **context(actual, actual["source_id"])))
     return {"rows_checked": checked, "mismatch_count": 0, "sources_checked": len(sources)}
 
 
@@ -478,110 +593,137 @@ def validate_outputs(output_dir: Path) -> None:
                 "normalization_version": NORMALIZATION_VERSION, "builder_version": BUILDER_VERSION,
                 "raw_layout_version": RAW_LAYOUT_VERSION, "unicode_version": unicodedata.unidata_version,
                 "dataset": DATASET_NAME, "source_homepage": SOURCE_PAGE, "license": LICENSE, "attribution": ATTRIBUTION}
-    if any(manifest.get(k) != v for k, v in expected.items()):
-        raise BuildError("Manifest contract mismatch")
+    differences = [key for key, value in expected.items() if manifest.get(key) != value]
+    if differences:
+        version_fields = {"format_version", "sqlite_schema_version", "normalization_version",
+                          "raw_layout_version", "builder_version", "unicode_version"}
+        versions = {key: {"expected": expected[key], "actual": safe_version(manifest.get(key))}
+                    for key in differences if key in version_fields}
+        raise BuildError(diagnostic("output.manifest", "Manifest contract mismatch",
+                                    fields=differences, versions=versions))
     sources = manifest["sources"]
     if manifest.get("source_round_trip") != {"rows_checked": manifest["record_count"], "mismatch_count": 0, "sources_checked": len(sources)}:
-        raise BuildError("Manifest source round-trip report mismatch")
+        raise BuildError(diagnostic("output.verify", "Manifest source round-trip report mismatch"))
     version = content_version(sources)
-    if manifest["content_version"] != version or any(manifest.get(k) != v for k, v in coverage(sources).items()):
-        raise BuildError("Content version/coverage mismatch")
+    if manifest["content_version"] != version:
+        raise BuildError(diagnostic("output.manifest", "Content version mismatch", expected_sha256=version,
+                                    actual_sha256=safe_hash(manifest["content_version"])))
+    coverage_mismatches = [key for key, value in coverage(sources).items() if manifest.get(key) != value]
+    if coverage_mismatches:
+        raise BuildError(diagnostic("output.manifest", "Coverage mismatch", fields=coverage_mismatches))
     sqlite_name = f"taiwan-new-books-{version}.sqlite"
     gzip_name = data_asset_name(version, manifest["gzip_sha256"])
     legacy_gzip_name = sqlite_name + ".gz"
     if manifest["sqlite_asset"] != sqlite_name or manifest["data_asset"] not in {gzip_name, legacy_gzip_name}:
-        raise BuildError("Unsafe or inconsistent asset filename")
+        raise BuildError(diagnostic("output.verify", "Unsafe or inconsistent asset filename"))
     sqlite_path, gzip_path = output_dir / sqlite_name, output_dir / manifest["data_asset"]
     for path, size_key, hash_key in ((sqlite_path, "uncompressed_size", "sqlite_sha256"),
                                      (gzip_path, "compressed_size", "gzip_sha256")):
-        if path.stat().st_size != manifest[size_key] or sha256_file(path) != manifest[hash_key]:
-            raise BuildError(f"Hash/size mismatch: {path.name}")
+        actual_size = path.stat().st_size
+        if actual_size != manifest[size_key]:
+            raise BuildError(diagnostic("output.verify", "Hash/size mismatch", check=size_key,
+                                        asset=safe_asset(path.name), expected_size=number(manifest[size_key]),
+                                        actual_size=actual_size))
+        actual_hash = sha256_file(path)
+        if actual_hash != manifest[hash_key]:
+            raise BuildError(diagnostic("output.verify", "Hash/size mismatch", check=hash_key,
+                                        asset=safe_asset(path.name), expected_sha256=safe_hash(manifest[hash_key]),
+                                        actual_sha256=actual_hash))
     with sqlite_path.open("rb") as stream:
         if stream.read(16) != b"SQLite format 3\x00":
-            raise BuildError("Invalid SQLite header")
+            raise BuildError(diagnostic("output.verify", "Invalid SQLite header"))
     try:
         if gzip.decompress(gzip_path.read_bytes()) != sqlite_path.read_bytes():
-            raise BuildError("gzip payload differs from SQLite")
+            raise BuildError(diagnostic("output.verify", "gzip payload differs from SQLite"))
     except (OSError, EOFError) as error:
-        raise BuildError("Invalid gzip") from error
+        raise BuildError(diagnostic("output.verify", "Invalid gzip")) from error
     with closing(sqlite3.connect(sqlite_path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True)) as connection:
-        if connection.execute("PRAGMA application_id").fetchone()[0] != APPLICATION_ID:
-            raise BuildError("Wrong SQLite application ID")
-        if connection.execute("PRAGMA user_version").fetchone()[0] != SQLITE_SCHEMA_VERSION:
-            raise BuildError("Wrong SQLite schema version")
-        if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
-            raise BuildError("SQLite integrity failure")
-        if connection.execute("PRAGMA foreign_key_check").fetchall():
-            raise BuildError("SQLite foreign key failure")
+        for check, expected_value in (("application_id", APPLICATION_ID), ("user_version", SQLITE_SCHEMA_VERSION)):
+            actual_value = connection.execute(f"PRAGMA {check}").fetchone()[0]
+            if actual_value != expected_value:
+                raise BuildError(diagnostic("output.sqlite", "SQLite contract mismatch", asset=sqlite_name,
+                                            check=check, expected=expected_value, actual=actual_value))
+        integrity = connection.execute("PRAGMA integrity_check").fetchall()
+        if integrity != [("ok",)]:
+            raise BuildError(diagnostic("output.sqlite", "SQLite integrity failure", asset=sqlite_name,
+                                        check="integrity_check", result_count=len(integrity)))
+        violations = connection.execute("PRAGMA foreign_key_check").fetchall()
+        if violations:
+            raise BuildError(diagnostic("output.sqlite", "SQLite foreign key failure", asset=sqlite_name,
+                                        check="foreign_key_check", violation_count=len(violations)))
         for table, required in (("metadata", {"key", "value"}), ("sources", SOURCE_COLUMNS), ("raw_layouts", LAYOUT_COLUMNS), ("books", BOOK_COLUMNS)):
             columns = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
             if not required.issubset(columns):
-                raise BuildError(f"Missing required table/columns: {table}")
+                raise BuildError(diagnostic("output.sqlite", "Missing required table/columns", table=table))
         metadata = dict(connection.execute("SELECT key,value FROM metadata"))
         if metadata.get("content_version") != version or metadata.get("normalization_version") != str(NORMALIZATION_VERSION):
-            raise BuildError("SQLite metadata mismatch")
+            raise BuildError(diagnostic("output.verify", "SQLite metadata mismatch"))
         count = connection.execute("SELECT COUNT(*) FROM books").fetchone()[0]
         if count <= 0 or count != manifest["record_count"] or count != sum(s["record_count"] for s in sources):
-            raise BuildError("Record count mismatch")
+            raise BuildError(diagnostic("output.verify", "Record count mismatch"))
         actual_sources = connection.execute("SELECT source_key,month,identifier,url,sha256,record_count FROM sources ORDER BY source_key").fetchall()
         expected_sources = sorted(tuple(s[k] for k in ("source_key", "month", "identifier", "url", "sha256", "record_count")) for s in sources)
         if actual_sources != expected_sources:
-            raise BuildError("Source provenance mismatch")
+            raise BuildError(diagnostic("output.verify", "Source provenance mismatch"))
         for source_id, record_count in connection.execute("SELECT id,record_count FROM sources"):
             if connection.execute("SELECT COUNT(*) FROM books WHERE source_id=?", (source_id,)).fetchone()[0] != record_count:
-                raise BuildError("Per-source record count mismatch")
+                raise BuildError(diagnostic("output.verify", "Per-source record count mismatch"))
         for table in ("books", "sources", "raw_layouts"):
             info = {row[1]: row for row in connection.execute(f"PRAGMA table_info({table})")}
             if info["id"][2].upper() != "INTEGER" or info["id"][5] != 1:
-                raise BuildError(f"Expected integer internal primary key: {table}")
+                raise BuildError(diagnostic("output.sqlite", "Expected integer internal primary key", table=table))
         columns = {row[1]: row[2].upper() for row in connection.execute("PRAGMA table_info(books)")}
         if ({"source_identifier", "source_key", "raw_record_json"} & columns.keys()
                 or any(columns[k] != "INTEGER" for k in ("source_id", "source_row", "raw_layout_id"))):
-            raise BuildError("Forbidden legacy hot-row identity or wrong integer reference")
+            raise BuildError(diagnostic("output.verify", "Forbidden legacy hot-row identity or wrong integer reference"))
         foreign_keys = {(row[3], row[2], row[4]) for row in connection.execute("PRAGMA foreign_key_list(books)")}
         if foreign_keys != {("source_id", "sources", "id"), ("raw_layout_id", "raw_layouts", "id")}:
-            raise BuildError("Missing expected source/layout foreign key declaration")
+            raise BuildError(diagnostic("output.verify", "Missing expected source/layout foreign key declaration"))
         index_rows = connection.execute("PRAGMA index_list(books)").fetchall()
         index_columns = {row[1]: tuple(col[2] for col in connection.execute(f'PRAGMA index_info("{row[1]}")')) for row in index_rows}
         expected_indexes = {"books_normalized_isbn_idx": ("normalized_isbn",),
                             "books_normalized_title_idx": ("normalized_title",),
                             "books_normalized_author_idx": ("normalized_author",)}
         if any(index_columns.get(name) != columns for name, columns in expected_indexes.items()):
-            raise BuildError("Required search B-tree missing or malformed")
+            raise BuildError(diagnostic("output.verify", "Required search B-tree missing or malformed"))
         if (len(index_rows) != 4 or not any(row[2] and index_columns[row[1]] == ("source_id", "source_row") for row in index_rows)):
-            raise BuildError("Expected only three search indexes and UNIQUE(source_id,source_row)")
+            raise BuildError(diagnostic("output.verify", "Expected only three search indexes and UNIQUE(source_id,source_row)"))
         if connection.execute("SELECT count(*) FROM sqlite_master WHERE upper(sql) LIKE '%CREATE VIRTUAL TABLE%'").fetchone()[0]:
-            raise BuildError("Virtual tables/FTS are outside this contract")
+            raise BuildError(diagnostic("output.verify", "Virtual tables/FTS are outside this contract"))
         layouts = {row[0]: {"id": row[0], "layout_version": row[1], "keys_json": row[2]}
                    for row in connection.execute("SELECT id,layout_version,keys_json FROM raw_layouts")}
-        if any(layout["layout_version"] != manifest["raw_layout_version"] for layout in layouts.values()):
-            raise BuildError("Raw layout version mismatch")
+        for layout in layouts.values():
+            if layout["layout_version"] != manifest["raw_layout_version"]:
+                raise BuildError(diagnostic("output.layout", "Raw layout version mismatch", layout_id=number(layout["id"]),
+                                            expected_version=manifest["raw_layout_version"],
+                                            actual_version=safe_version(layout["layout_version"])))
         layout_keys = [tuple(decode_layout(layout)) for layout in layouts.values()]
         if (len(set(layout_keys)) != len(layout_keys) or not layouts
                 or sorted(layouts) != list(range(1, len(layouts) + 1))
                 or [tuple(decode_layout(layouts[index])) for index in sorted(layouts)] != sorted(layout_keys)):
-            raise BuildError("Duplicate, empty or nondeterministically numbered raw layouts")
+            raise BuildError(diagnostic("output.verify", "Duplicate, empty or nondeterministically numbered raw layouts"))
         if metadata.get("raw_layout_version") != str(RAW_LAYOUT_VERSION):
-            raise BuildError("Raw layout metadata mismatch")
+            raise BuildError(diagnostic("output.layout", "Raw layout metadata mismatch", expected_version=RAW_LAYOUT_VERSION,
+                                        actual_version=safe_version(metadata.get("raw_layout_version"))))
         cursor = connection.execute("SELECT * FROM books ORDER BY id")
         names = [column[0] for column in cursor.description]
         used_layouts = set()
         for row in cursor:
             book = dict(zip(names, row))
             if any(type(book[key]) is not int or book[key] <= 0 for key in ("id", "source_id", "source_row", "raw_layout_id")):
-                raise BuildError("Invalid internal integer identity/ordinal")
+                raise BuildError(diagnostic("output.verify", "Invalid internal integer identity/ordinal"))
             layout = layouts[book["raw_layout_id"]]
             raw = reconstruct_raw_record(book, layout)
             header_to_column = RAW_HEADER_TO_COLUMN[layout["layout_version"]]
             present_columns = {header_to_column[key] for key in raw if key in header_to_column}
             if book["source_row"] < 2 or any(book[column] != "" for column in RAW_FIELDS.keys() - present_columns):
-                raise BuildError("Invalid source ordinal or nonempty absent raw field")
+                raise BuildError(diagnostic("output.verify", "Invalid source ordinal or nonempty absent raw field"))
             used_layouts.add(book["raw_layout_id"])
             if (book["normalized_title"] != normalize_text(raw["申請書名"])
                     or book["normalized_author"] != normalize_text(raw["作者"])):
-                raise BuildError("Normalized search fields differ from reconstructed raw values")
+                raise BuildError(diagnostic("output.verify", "Normalized search fields differ from reconstructed raw values"))
         if used_layouts != layouts.keys():
-            raise BuildError("Unused raw layout")
+            raise BuildError(diagnostic("output.verify", "Unused raw layout"))
 
 
 def build_index(output_dir: Path, resources: list[dict] | None = None,
@@ -617,8 +759,11 @@ def build_index(output_dir: Path, resources: list[dict] | None = None,
         for path in (sqlite_path, gzip_path):
             destination = output_dir / path.name
             if destination.exists():
-                if sha256_file(destination) != sha256_file(path):
-                    raise BuildError("Immutable asset conflict; bump builder/contract version")
+                existing_hash, candidate_hash = sha256_file(destination), sha256_file(path)
+                if existing_hash != candidate_hash:
+                    raise BuildError(diagnostic("output.immutable", "Immutable asset conflict",
+                                                asset=safe_asset(path.name), existing_sha256=existing_hash,
+                                                candidate_sha256=candidate_hash))
             else:
                 os.replace(path, destination)
         os.replace(staged / OUTPUT_MANIFEST, output_dir / OUTPUT_MANIFEST)
@@ -627,7 +772,7 @@ def build_index(output_dir: Path, resources: list[dict] | None = None,
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = SafeArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, default=Path("build/taiwan-new-books-index"))
     parser.add_argument("--sources", type=Path, help="Explicit source config; relative local paths resolve beside config")
     parser.add_argument("--source-page", default=SOURCE_PAGE, help="Enumerate only explicit official month links")
@@ -637,7 +782,10 @@ def main() -> int:
         manifest = build_index(args.output_dir, load_sources_config(args.sources) if args.sources else None,
                                args.source_page, args.built_at)
     except (BuildError, OSError, ValueError, sqlite3.Error, KeyError, TypeError) as error:
-        print(f"error: {error}")
+        report_failure(failure(error, "builder"))
+        return 1
+    except Exception as error:
+        report_failure(failure(error, "builder", internal=True))
         return 1
     print(f"Built {manifest['record_count']} records; months={','.join(manifest['coverage_months'])}; "
           f"content_version={manifest['content_version']}")

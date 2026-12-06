@@ -1,13 +1,17 @@
+from contextlib import redirect_stderr
 import csv
+import io
 import json
 from pathlib import Path
+from subprocess import CalledProcessError
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from build_index import OUTPUT_MANIFEST, BuildError, build_index, digest_bytes
 from publish_index_v2 import (
-    Asset, GitHubRelease, PublicationError, V2_POINTER, publish, rollback,
+    Asset, GitHubRelease, PublicationError, V2_POINTER, main, publish, rollback, verify_remote,
 )
 
 LEGACY = "taiwan-new-books-manifest.json"
@@ -141,8 +145,10 @@ class PublishIndexTest(unittest.TestCase):
 
     def test_same_name_conflict_is_not_overwritten(self):
         asset = self.release.seed(self.manifest["data_asset"], b"wrong bytes")
-        with self.assertRaisesRegex(PublicationError, "Remote asset verification failed"):
+        with self.assertRaisesRegex(PublicationError, "Remote asset verification failed") as raised:
             publish(self.output, self.release)
+        for token in ("asset.readback", "size_mismatch", "immutable_asset_conflict", asset.name):
+            self.assertIn(token, str(raised.exception))
         self.assertEqual((asset, b"wrong bytes"), self.release.assets[asset.name])
         self.assertNotIn(V2_POINTER, self.release.assets)
 
@@ -165,8 +171,9 @@ class PublishIndexTest(unittest.TestCase):
         next_output = self.publish_next()
         self.release.fail_pointer_upload = True
         self.release.concurrent_pointer = b"another publisher"
-        with self.assertRaisesRegex(PublicationError, "Injected pointer upload failure"):
+        with self.assertRaisesRegex(PublicationError, "V2 pointer upload failed") as raised:
             publish(next_output, self.release)
+        self.assertIn('"pointer_state":"unconfirmed"', str(raised.exception))
         self.assertEqual(b"another publisher", self.release.assets[V2_POINTER][1])
 
     def test_pointer_readback_failure_keeps_archives_for_guarded_rollback(self):
@@ -199,6 +206,63 @@ class PublishIndexTest(unittest.TestCase):
         self.assertEqual(self.body, self.release.assets[V2_POINTER][1])
         self.assertTrue(all(name in self.release.assets for name in
                             [self.manifest["data_asset"], self.archive]))
+
+    def test_readback_distinguishes_hash_and_asset_id_mismatches(self):
+        name = self.manifest["data_asset"]
+        body = (self.output / name).read_bytes()
+        asset = self.release.seed(name, bytes([body[0] ^ 1]) + body[1:])
+        with self.assertRaisesRegex(PublicationError, "sha256_mismatch") as raised:
+            verify_remote(self.release, self.root, asset, len(body), digest_bytes(body))
+        self.assertIn(digest_bytes(body), str(raised.exception))
+        asset = self.release.seed(name, body)
+        changed = Asset(asset.id + 1, name)
+        with patch.object(self.release, "find", return_value=changed):
+            with self.assertRaisesRegex(PublicationError, "asset_id_mismatch") as mismatch:
+                verify_remote(self.release, self.root, asset, len(body), digest_bytes(body))
+        self.assertIn(f'"actual_asset_id":{changed.id}', str(mismatch.exception))
+        self.assertNotIn(V2_POINTER, self.release.assets)
+
+    def test_publisher_cli_does_not_echo_gh_stderr_command_or_sqlite_error(self):
+        argv = ["publish_index_v2", "publish", "--output-dir", str(self.output)]
+        injected = CalledProcessError(7, ["gh", "api", "CREDENTIAL"], stderr=b"CREDENTIAL\r\n::error::secret")
+        with patch("sys.argv", argv), patch("publish_index_v2.subprocess.run", side_effect=injected) as cli, \
+                redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(1, main())
+        self.assertNotIn("CREDENTIAL", stderr.getvalue())
+        self.assertNotIn("::error::", stderr.getvalue())
+        self.assertIn("release.cli", stderr.getvalue())
+        self.assertIn('"exit_code":7', stderr.getvalue())
+        self.assertIsNotNone(cli.call_args.kwargs["stderr"])
+        with patch("sys.argv", argv), patch("publish_index_v2.GitHubRelease", return_value=self.release), \
+                patch("publish_index_v2.validate_outputs", side_effect=sqlite3.DatabaseError("CREDENTIAL")), \
+                redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(1, main())
+        self.assertIn("publication.publish", stderr.getvalue())
+        self.assertIn("DatabaseError", stderr.getvalue())
+        self.assertNotIn("CREDENTIAL", stderr.getvalue())
+        self.assertNotIn(V2_POINTER, self.release.assets)
+        with patch("sys.argv", ["publish_index_v2", "--CREDENTIAL"]), redirect_stderr(io.StringIO()) as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                main()
+        self.assertEqual(2, raised.exception.code)
+        self.assertNotIn("CREDENTIAL", stderr.getvalue())
+
+    def test_failed_recovery_reports_unconfirmed_and_never_claims_restoration(self):
+        next_output = self.publish_next()
+        original_upload = self.release.upload
+
+        def fail_pointer_upload(path):
+            if path.name == V2_POINTER:
+                raise PublicationError("SECRET")
+            original_upload(path)
+
+        with patch.object(self.release, "upload", side_effect=fail_pointer_upload):
+            with self.assertRaisesRegex(PublicationError, "V2 pointer recovery failed") as raised:
+                publish(next_output, self.release)
+        message = str(raised.exception)
+        self.assertIn('"pointer_state":"unconfirmed"', message)
+        self.assertNotIn("SECRET", message)
+        self.assertNotIn("restored and verified", message)
 
     def test_github_backend_rejects_direct_legacy_upload_and_delete(self):
         release = GitHubRelease.__new__(GitHubRelease)

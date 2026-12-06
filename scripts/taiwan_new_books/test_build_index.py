@@ -1,15 +1,22 @@
 import csv
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from email.message import Message
+import io
 import gzip
+import hashlib
 import json
 import sqlite3
+import sys
 import tempfile
 import unittest
+from urllib.error import HTTPError, URLError
 from pathlib import Path
 from unittest.mock import patch
 
 from verify_index import compare_v2_rows, verify_index
-from verify_runner import validate_runner
+from verify_runner import main as runner_main, snapshot_sources, validate_runner
+from build_index import main as builder_main, request_bytes
+from diagnostics import Diagnostic, diagnostic, report_failure
 
 from build_index import (
     APPLICATION_ID, FORMAT_VERSION, NORMALIZATION_VERSION, OUTPUT_MANIFEST, SQLITE_SCHEMA_VERSION,
@@ -199,8 +206,11 @@ class BuildIndexTest(unittest.TestCase):
         _, expected = read_sources([resource])
         with closing(sqlite3.connect(out / m["sqlite_asset"])) as c, c:
             c.execute("UPDATE books SET raw_extras_values_json='[\"changed\"]'")
-            with self.assertRaisesRegex(BuildError, "Raw round-trip mismatch"):
+            with self.assertRaisesRegex(BuildError, "Raw round-trip mismatch") as raised:
                 verify_source_rows(c, expected)
+            for token in ("round_trip", resource["sha256"], '"month":"2026-03"', '"ordinal":2', '"field_count":1'):
+                self.assertIn(token, str(raised.exception))
+            self.assertNotIn("changed", str(raised.exception))
 
     def test_source_round_trip_checks_provenance_and_extra_rows(self):
         resource = self.source()
@@ -212,7 +222,10 @@ class BuildIndexTest(unittest.TestCase):
                 verify_source_rows(c, expected)
 
     def test_rejects_invalid_layout_and_extras(self):
-        self.corrupt_database("UPDATE raw_layouts SET layout_version=99")
+        # Out-of-contract versions fail even when binary checksums have been recomputed.
+        message = self.corrupt_database("UPDATE raw_layouts SET layout_version=99")
+        for field in ("stage=output.layout", '"layout_id":1', '"expected_version":2', '"actual_version":99'):
+            self.assertIn(field, message)
         self.corrupt_database("UPDATE raw_layouts SET layout_version=1")
         self.corrupt_database("UPDATE metadata SET value='1' WHERE key='raw_layout_version'")
         self.corrupt_database("UPDATE books SET raw_extras_values_json='[]'")
@@ -409,12 +422,15 @@ class BuildIndexTest(unittest.TestCase):
         # Rehash to exercise structural validation rather than only hash validation.
         m["sqlite_sha256"] = sha256_file(path)
         m["uncompressed_size"] = path.stat().st_size
-        (out / m["data_asset"]).write_bytes(gzip.compress(path.read_bytes(), mtime=0))
-        m["gzip_sha256"] = sha256_file(out / m["data_asset"])
-        m["compressed_size"] = (out / m["data_asset"]).stat().st_size
+        gzip_bytes = gzip.compress(path.read_bytes(), mtime=0)
+        m["gzip_sha256"] = digest_bytes(gzip_bytes)
+        m["compressed_size"] = len(gzip_bytes)
+        m["data_asset"] = data_asset_name(m["content_version"], m["gzip_sha256"])
+        (out / m["data_asset"]).write_bytes(gzip_bytes)
         (out / OUTPUT_MANIFEST).write_text(json.dumps(m), encoding="utf-8")
-        with self.assertRaises(BuildError):
+        with self.assertRaises(BuildError) as failure:
             validate_outputs(out)
+        return str(failure.exception)
 
     def test_rejects_wrong_schema(self):
         self.corrupt_database("PRAGMA user_version=99")
@@ -463,8 +479,14 @@ class BuildIndexTest(unittest.TestCase):
         out, m = self.build([a])
         previous = (out / OUTPUT_MANIFEST).read_bytes()
         (out / m["data_asset"]).write_bytes(b"conflict")
-        with self.assertRaisesRegex(BuildError, "Immutable"):
+        with self.assertRaisesRegex(BuildError, "Immutable") as failure:
             self.build([a])
+        message = str(failure.exception)
+        self.assertIn("stage=output.immutable", message)
+        details = json.loads(message[message.index("{"):])
+        self.assertEqual(m["data_asset"], details["asset"])
+        self.assertEqual(hashlib.sha256(b"conflict").hexdigest(), details["existing_sha256"])
+        self.assertEqual(m["gzip_sha256"], details["candidate_sha256"])
         self.assertEqual(previous, (out / OUTPUT_MANIFEST).read_bytes())
 
     def test_discovery_enumerates_only_explicit_month_links(self):
@@ -520,6 +542,173 @@ class BuildIndexTest(unittest.TestCase):
         self.assertEqual(resource["sha256"], report["sources"][0]["sha256"])
         self.assertEqual({"rows_checked": 1, "mismatch_count": 0, "sources_checked": 1}, report["source_round_trip"])
         self.assertEqual({"python", "unicode", "sqlite", "zlib_compile", "zlib_runtime"}, report["runtime"].keys())
+
+    def error_for_bytes(self, body):
+        resource = self.source(
+            month="2026-10", url="https://isbn.ncl.edu.tw/FCKEDITOR_UploadFiles/1795412644.csv?token=PRIVATE#fragment")
+        resource["path"].write_bytes(body)
+        resource["sha256"] = digest_bytes(body)
+        with self.assertRaises(BuildError) as raised:
+            read_sources([resource])
+        message = str(raised.exception)
+        for expected in ("2026-10", "1795412644.csv", resource["sha256"]):
+            self.assertIn(expected, message)
+        self.assertNotIn("PRIVATE", message)
+        self.assertNotIn("#fragment", message)
+        return message
+
+    def test_listing_http_error_and_empty_discovery_have_distinct_stages(self):
+        response_headers = Message()
+        response_headers["Content-Type"] = "text/html"
+        with patch("build_index.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = HTTPError(
+                "https://user:SECRET@isbn.ncl.edu.tw/path?token=SECRET", 503, "SECRET", response_headers, None)
+            with self.assertRaises(BuildError) as raised:
+                discover_sources()
+        message = str(raised.exception)
+        for token in ("listing.fetch", "http_error", '"status":503', "text/html"):
+            self.assertIn(token, message)
+        self.assertNotIn("SECRET", message)
+        with patch("build_index.request_bytes", return_value=(b"no links", None, "utf-8")):
+            with self.assertRaisesRegex(BuildError, "listing.discovery"):
+                discover_sources()
+
+    def test_snapshot_source_timeout_and_url_credentials_are_redacted(self):
+        url = "https://isbn.ncl.edu.tw/FCKEDITOR_UploadFiles/1795412644.csv?token=SECRET"
+        with patch("verify_runner.discover_sources", return_value=[{"month": "2026-10", "url": url}]), \
+                patch("build_index.urllib.request.build_opener") as opener:
+            opener.return_value.open.side_effect = URLError(TimeoutError("SECRET"))
+            with self.assertRaises(BuildError) as raised:
+                snapshot_sources(self.root)
+        message = str(raised.exception)
+        for token in ("source.fetch", "timeout", "2026-10", "1795412644.csv"):
+            self.assertIn(token, message)
+        self.assertNotIn("SECRET", message)
+        with self.assertRaises(BuildError) as invalid:
+            request_bytes("https://user:SECRET@isbn.ncl.edu.tw/FCKEDITOR_UploadFiles/1795412644.csv?token=SECRET#SECRET")
+        self.assertNotIn("SECRET", str(invalid.exception))
+        self.assertNotIn("user:", str(invalid.exception))
+
+    def test_header_diagnostics_are_precise_and_bounded(self):
+        canonical_header = ",".join(HEADERS)
+        cases = [
+            (canonical_header.replace(",ISBN,", ","), '"missing_headers":["ISBN"]'),
+            (canonical_header + ",作者", '"duplicate_headers":["作者"]'),
+            (canonical_header + ",出版機構簡稱", '"publisher_issue":"both_present"'),
+            (canonical_header.replace(",出版機構,", ","), '"publisher_issue":"neither_present"'),
+        ]
+        for header, expected in cases:
+            with self.subTest(expected=expected):
+                report = self.error_for_bytes((header + "\n").encode())
+                self.assertIn("source.header", report)
+                self.assertIn(expected, report)
+        sensitive = "PRIVATE BOOK TITLE"
+        headerless = self.error_for_bytes((sensitive + ',"name\r\n::warning::secret",0\n').encode())
+        self.assertNotIn(sensitive, headerless)
+        self.assertNotIn("::warning::", headerless)
+        self.assertIn('"actual_headers":[]', headerless)
+        oversized = self.error_for_bytes((",".join(["作者"] * 1000 + [sensitive * 500]) + "\n").encode())
+        self.assertLess(len(oversized), 1200)
+        self.assertIn('"column_count":1001', oversized)
+        self.assertNotIn(sensitive, oversized)
+
+    def test_utf8_csv_syntax_and_row_width_have_distinct_diagnostics(self):
+        self.assertIn('"byte_offset":3', self.error_for_bytes(b"\xef\xbb\xbf\xff"))
+        header = (",".join(HEADERS) + "\n").encode()
+        syntax = self.error_for_bytes(header + b'"unclosed\n')
+        self.assertIn("source.parse", syntax)
+        self.assertIn('"ordinal":2', syntax)
+        self.assertIn('"physical_line":2', syntax)
+        width = self.error_for_bytes(header + b"PRIVATE VALUE,only two\n")
+        for part in ("source.row", '"ordinal":2', '"expected_columns":13', '"actual_columns":2'):
+            self.assertIn(part, width)
+        self.assertNotIn("PRIVATE VALUE", width)
+
+    def test_pinned_source_checksum_has_identity_and_both_hashes(self):
+        source = self.source(identifier="PRIVATE-TOKEN")
+        actual = source["sha256"]
+        source["sha256"] = "0" * 64
+        with self.assertRaises(BuildError) as raised:
+            read_sources([source])
+        text = str(raised.exception)
+        for token in ("source.checksum", "2026-03", "opaque-sha256", "0" * 64, actual):
+            self.assertIn(token, text)
+        self.assertNotIn("PRIVATE-TOKEN", text)
+
+    def test_size_and_checksum_diagnostics_report_asset_and_expected_actual(self):
+        for key, sha_key in (("data_asset", "gzip_sha256"), ("sqlite_asset", "sqlite_sha256")):
+            with self.subTest(key=key):
+                out, manifest = self.build([self.source()], directory=f"hash-{key}")
+                asset = out / manifest[key]
+                body = asset.read_bytes()
+                tampered = bytes([body[0] ^ 1]) + body[1:]
+                asset.write_bytes(tampered)
+                with self.assertRaises(BuildError) as raised:
+                    validate_outputs(out)
+                for token in ("output.verify", sha_key, asset.name, manifest[sha_key], digest_bytes(tampered)):
+                    self.assertIn(token, str(raised.exception))
+                asset.write_bytes(tampered + b"x")
+                with self.assertRaises(BuildError) as raised:
+                    validate_outputs(out)
+                self.assertIn(f'"expected_size":{len(body)}', str(raised.exception))
+                self.assertIn(f'"actual_size":{len(body) + 1}', str(raised.exception))
+
+    def test_repeat_failure_reports_only_divergent_identity_fields(self):
+        def changed(output, resources, built_at):
+            result = build_index(output, resources, built_at=built_at)
+            if output.name.startswith("taiwan-index-repeat-"):
+                result["gzip_sha256"] = "0" * 64
+            return result
+
+        with patch("verify_runner.build_index", side_effect=changed):
+            with self.assertRaises(BuildError) as raised:
+                validate_runner(self.root / "first", [self.source()], repeat=True)
+        message = str(raised.exception)
+        self.assertIn("runner.repeat", message)
+        self.assertIn("gzip_sha256", message)
+        self.assertIn("0" * 64, message)
+        self.assertNotIn("sqlite_sha256", message)
+
+    def test_cli_preserves_exit_codes_and_suppresses_exception_payloads(self):
+        for entry, module, target in ((builder_main, "build_index", "build_index"),
+                                      (runner_main, "verify_runner", "snapshot_sources")):
+            for error, expected in ((BuildError(diagnostic("source.fetch", "timeout")), "source.fetch"),
+                                    (RuntimeError("PRIVATE\r\n::warning::injected"), "internal error")):
+                stderr = io.StringIO()
+                with patch("sys.argv", [module, "--output-dir", str(self.root)]), \
+                        patch(module + "." + target, side_effect=error), patch.dict("os.environ", {"GITHUB_ACTIONS": "false"}), \
+                        redirect_stderr(stderr):
+                    self.assertEqual(1, entry())
+                text = stderr.getvalue()
+                self.assertEqual(1, len(text.splitlines()))
+                self.assertIn(expected, text)
+                self.assertNotIn("PRIVATE", text)
+                self.assertNotIn("Traceback", text)
+            with patch("sys.argv", [module, "--PRIVATE"]), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as raised:
+                    entry()
+            self.assertEqual(2, raised.exception.code)
+            self.assertNotIn("PRIVATE", errors.getvalue())
+
+    def test_runner_success_and_single_actions_annotation(self):
+        with patch("sys.argv", ["verify_runner", "--output-dir", str(self.root / "runner")]), \
+                patch("verify_runner.snapshot_sources", return_value=[self.source()]), redirect_stdout(io.StringIO()):
+            self.assertEqual(0, runner_main())
+        self.assertTrue((self.root / "runner" / "runner-validation.json").exists())
+        with patch("sys.argv", ["verify_runner", "--output-dir", str(self.root)]), \
+                patch.dict("os.environ", {"GITHUB_ACTIONS": "true"}), \
+                patch("verify_runner.snapshot_sources",
+                      side_effect=BuildError(diagnostic("source.fetch", "timeout", detail="50%"))), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(1, runner_main())
+        self.assertEqual("", errors.getvalue())
+        self.assertEqual(1, len(output.getvalue().splitlines()))
+        self.assertTrue(output.getvalue().startswith("::error title=Taiwan index build failed::"))
+        self.assertIn("50%25", output.getvalue())
+        with redirect_stdout(io.StringIO()) as output:
+            report_failure(Diagnostic("first%\r\n::warning::extra"), actions=True)
+        self.assertEqual(1, len(output.getvalue().splitlines()))
+        self.assertIn("%25%0D%0A::warning::extra", output.getvalue())
 
     def test_workflow_schedule_and_dispatch_are_build_only(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build-taiwan-new-books-index.yml"
