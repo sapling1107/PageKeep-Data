@@ -2,10 +2,6 @@ import csv
 from contextlib import closing
 import gzip
 import json
-import os
-import shutil
-import subprocess
-import sys
 import sqlite3
 import tempfile
 import unittest
@@ -91,28 +87,93 @@ class BuildIndexTest(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 c.execute("INSERT INTO books (" + ",".join(columns) + ") SELECT " + ",".join(columns) + " FROM books")
 
-    def test_all_three_verified_header_shapes_round_trip(self):
+    def test_all_verified_header_shapes_round_trip(self):
         fixture = json.loads(Path(__file__).with_name("raw_layout_fixtures.json").read_text(encoding="utf-8"))
         self.assertEqual(RAW_LAYOUT_VERSION, fixture["layout_version"])
-        self.assertEqual([27, 27, 28], sorted(len(layout["keys"]) for layout in fixture["layouts"]))
+        self.assertEqual([27, 27, 27, 28], sorted(len(layout["keys"]) for layout in fixture["layouts"]))
         resources, originals = [], []
-        for index, layout in enumerate(fixture["layouts"]):
+        for layout in fixture["layouts"]:
             raw = {key: self.row().get(key, "") for key in layout["keys"]}
             # Exercise distinct legacy names and blank values without role interpretation.
             for key in ("常用分類", "建議上架分類", "是否為翻譯書", "是否為引進版權著作"):
                 if key in raw:
                     raw[key] = " 原始 " + key + " "
+            if "出版機構簡稱" in raw:
+                raw["出版機構簡稱"] = "  Ａ\t出版社  "
             originals.append(raw)
-            resources.append(self.source(f"2026-0{index + 1}", [raw], headers=layout["keys"]))
+            resources.append(self.source(layout["verified_months"][0], [raw], headers=layout["keys"]))
         out, m = self.build(resources)
         reconstructed = self.reconstructed(out, m)
         self.assertEqual(sorted(map(canonical, originals)), sorted(map(canonical, reconstructed)))
-        self.assertEqual([(3,)], self.query(out, m, "SELECT count(*) FROM raw_layouts"))
-        self.assertEqual({"rows_checked": 3, "mismatch_count": 0, "sources_checked": 3}, m["source_round_trip"])
+        self.assertEqual([(4,)], self.query(out, m, "SELECT count(*) FROM raw_layouts"))
+        self.assertEqual({"rows_checked": 4, "mismatch_count": 0, "sources_checked": 4}, m["source_round_trip"])
         reverse_out, reverse_manifest = self.build(list(reversed(resources)), "reversed-layouts")
         self.assertEqual(m, reverse_manifest)
         self.assertEqual((out / m["sqlite_asset"]).read_bytes(), (reverse_out / m["sqlite_asset"]).read_bytes())
         self.assertTrue(any("" in raw and raw[""] == "" for raw in reconstructed))
+        self.assertIn(("  Ａ\t出版社  ",), self.query(out, m, "SELECT publisher FROM books"))
+        self.assertEqual([(2,)], self.query(out, m, "SELECT DISTINCT layout_version FROM raw_layouts"))
+
+    def test_invalid_publisher_headers_fail_even_with_equal_or_empty_values(self):
+        cases = [
+            ([], {}),
+            (["出版機構", "出版機構簡稱"], {"出版機構": "同值", "出版機構簡稱": "同值"}),
+            (["出版機構", "出版機構簡稱"], {"出版機構": "", "出版機構簡稱": "簡稱"}),
+            (["出版機構", "出版機構"], {"出版機構": "重複"}),
+            (["出版機構簡稱", "出版機構簡稱"], {"出版機構簡稱": "重複"}),
+        ]
+        for publisher_headers, publisher_values in cases:
+            raw = self.row(**publisher_values)
+            if "出版機構" not in publisher_headers:
+                raw.pop("出版機構")
+            headers = [h for h in HEADERS if h != "出版機構"] + publisher_headers
+            resource = self.source(rows=[raw], headers=headers)
+            with self.subTest(headers=publisher_headers, values=publisher_values):
+                with self.assertRaisesRegex(BuildError, "Missing/duplicate CSV headers"):
+                    self.build([resource])
+
+    def test_empty_publisher_round_trip_preserves_the_actual_key(self):
+        for key in ("出版機構", "出版機構簡稱"):
+            raw = self.row()
+            raw.pop("出版機構")
+            raw[key] = ""
+            resource = self.source(rows=[raw], headers=list(raw))
+            with self.subTest(header=key):
+                out, m = self.build([resource], directory=f"publisher-{self.counter}")
+                self.assertEqual([("",)], self.query(out, m, "SELECT publisher FROM books"))
+                self.assertEqual([raw], self.reconstructed(out, m))
+
+    def test_layout_v1_keeps_historical_publisher_alternative_as_an_extra(self):
+        raw = self.row(**{"出版機構簡稱": " legacy extra "})
+        keys = sorted(raw)
+        book = {column: raw.get(key, "") for column, key in RAW_FIELDS.items()}
+        book["raw_extras_values_json"] = canonical([raw[key] for key in keys if key not in RAW_FIELDS.values()])
+        layout = {"layout_version": 1, "keys_json": canonical(keys)}
+        self.assertEqual(raw, reconstruct_raw_record(book, layout))
+        with self.assertRaisesRegex(BuildError, "Invalid raw layout"):
+            reconstruct_raw_record(book, {**layout, "layout_version": 2})
+
+    def test_alternative_publisher_and_provenance_tampering_fail_round_trip(self):
+        raw = self.row()
+        raw["出版機構簡稱"] = raw.pop("出版機構")
+        resource = self.source(rows=[raw], headers=list(raw))
+        out, m = self.build([resource])
+        _, expected = read_sources([resource])
+        for sql, error in (
+            ("UPDATE books SET publisher='changed'", "Raw round-trip mismatch"),
+            ("UPDATE sources SET source_key='changed'", "Provenance mismatch"),
+        ):
+            with self.subTest(sql=sql), closing(sqlite3.connect(out / m["sqlite_asset"])) as c:
+                c.execute(sql)
+                with self.assertRaisesRegex(BuildError, error):
+                    verify_source_rows(c, expected)
+
+    def test_same_sources_have_different_v1_and_v2_content_identity(self):
+        _, m = self.build([self.source()])
+        self.assertEqual("4", m["builder_version"])
+        self.assertEqual(2, m["raw_layout_version"])
+        with patch("build_index.RAW_LAYOUT_VERSION", 1), patch("build_index.BUILDER_VERSION", "3"):
+            self.assertNotEqual(content_version(m["sources"]), m["content_version"])
 
     def test_shared_layout_and_positional_unknown_empty_and_missing_fields(self):
         raw = self.row(**{"未知新欄位": "  Ａ\t原始值  ", "": ""})
@@ -151,6 +212,8 @@ class BuildIndexTest(unittest.TestCase):
 
     def test_rejects_invalid_layout_and_extras(self):
         self.corrupt_database("UPDATE raw_layouts SET layout_version=99")
+        self.corrupt_database("UPDATE raw_layouts SET layout_version=1")
+        self.corrupt_database("UPDATE metadata SET value='1' WHERE key='raw_layout_version'")
         self.corrupt_database("UPDATE books SET raw_extras_values_json='[]'")
 
     def test_schema_change_changes_content_identity_but_not_normalization(self):
@@ -446,162 +509,21 @@ class BuildIndexTest(unittest.TestCase):
         config.write_text(json.dumps({"sources": [{**a, "path": a["path"].name}]}), encoding="utf-8")
         self.assertEqual(a["path"], load_sources_config(config)[0]["path"])
 
-    def workflow_steps(self):
-        path = Path(__file__).resolve().parents[2] / ".github/workflows/build-taiwan-new-books-index.yml"
-        steps = {}
-        for block in path.read_text().split("      - name: ")[1:]:
-            if "        run: |\n" in block:
-                name = block.splitlines()[0]
-                steps[name] = "\n".join(line[10:] if line.startswith("          ") else line
-                                         for line in block.split("        run: |\n", 1)[1].splitlines())
-        return steps
-
-    def run_workflow(self, out, names, fail_upload=False):
-        # Run the actual shell steps against an isolated fake gh; no account/network writes.
-        binary = self.root / "bin"
-        binary.mkdir(exist_ok=True)
-        remote = self.root / "remote"
-        remote.mkdir(exist_ok=True)
-        (self.root / "build").mkdir(exist_ok=True)
-        module_dir = self.root / "scripts/taiwan_new_books"
-        module_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(__file__).with_name("build_index.py"), module_dir / "build_index.py")
-        gh = binary / "gh"
-        gh.write_text("#!" + sys.executable + "\n" + r"""
-import fnmatch, json, os, shutil, sys
-from pathlib import Path
-root = Path(os.environ['FAKE_REMOTE'])
-a = sys.argv[1:]
-with (root.parent / 'gh-log').open('a') as log: log.write(json.dumps(a) + '\n')
-assert a[0] == 'release'
-op = a[1]
-if op == 'view':
-    if not (root / '.release').exists(): sys.exit(1)
-    print(json.dumps({'assets': [{'name': p.name} for p in root.iterdir() if p.is_file() and not p.name.startswith('.')]}))
-elif op == 'create':
-    (root / '.release').touch()
-elif op == 'upload':
-    source = Path(a[-1])
-    if os.environ.get('FAIL_UPLOAD') == '1' and source.name.endswith('.gz'): sys.exit(42)
-    destination = root / source.name
-    if destination.exists() and '--clobber' not in a: sys.exit(1)
-    if source.name == 'taiwan-new-books-manifest.json':
-        m = json.loads(source.read_text())
-        if not (root / m['data_asset']).is_file(): sys.exit(43)
-    shutil.copyfile(source, destination)
-elif op == 'download':
-    pattern = a[a.index('--pattern') + 1]
-    directory = Path(a[a.index('--dir') + 1]); directory.mkdir(parents=True, exist_ok=True)
-    matches = [p for p in root.iterdir() if fnmatch.fnmatch(p.name, pattern)]
-    if not matches: sys.exit(1)
-    for source in matches:
-        destination = directory / source.name
-        if destination.exists() and '--clobber' not in a: sys.exit(1)
-        shutil.copyfile(source, destination)
-else: sys.exit(2)
-""", encoding="utf-8")
-        gh.chmod(0o755)
-        env = {**os.environ, "PATH": str(binary) + os.pathsep + os.environ['PATH'],
-               "OUTPUT_DIR": str(out), "RELEASE_TAG": "test-index", "FAKE_REMOTE": str(remote),
-               "GITHUB_OUTPUT": str(self.root / "github-output"), "FAIL_UPLOAD": "1" if fail_upload else "0"}
-        result = None
-        for name in names:
-            result = subprocess.run(["bash", "-c", self.workflow_steps()[name]], cwd=self.root, env=env,
-                                    capture_output=True, text=True)
-            if result.returncode:
-                break
-        return result
-
-    def test_workflow_shell_syntax(self):
-        for name, script in self.workflow_steps().items():
-            with self.subTest(step=name):
-                result = subprocess.run(["bash", "-n"], input=script, capture_output=True, text=True)
-                self.assertEqual(0, result.returncode, result.stderr)
-
-    def test_workflow_upload_archive_and_publish_last(self):
-        out, m = self.build([self.source()])
-        result = self.run_workflow(out, ["Create fixed data release if needed", "Upload immutable data asset",
-                                         "Archive immutable manifest for rollback", "Publish stable manifest LAST"])
-        self.assertEqual(0, result.returncode, result.stderr)
-        remote = self.root / "remote"
-        self.assertEqual(m, json.loads((remote / OUTPUT_MANIFEST).read_text()))
-        self.assertEqual(1, len(list(remote.glob("taiwan-new-books-manifest-*.json"))))
-        operations = [json.loads(line) for line in (self.root / "gh-log").read_text().splitlines()]
-        uploads = [op for op in operations if op[1] == "upload"]
-        self.assertEqual(OUTPUT_MANIFEST, Path(uploads[-1][-1]).name)
-        self.assertNotIn('--clobber', uploads[0])
-
-    def test_workflow_archives_old_pointer_and_keeps_old_data(self):
-        out, old = self.build([self.source()])
-        remote = self.root / "remote"; remote.mkdir()
-        (remote / '.release').touch()
-        shutil.copyfile(out / old['data_asset'], remote / old['data_asset'])
-        previous_bytes = json.dumps(old).encode()
-        (remote / OUTPUT_MANIFEST).write_bytes(previous_bytes)
-        _, new = self.build([self.source("2026-04")])
-        result = self.run_workflow(out, ["Compare with published manifest", "Upload immutable data asset",
-                                         "Archive immutable manifest for rollback", "Publish stable manifest LAST"])
-        self.assertEqual(0, result.returncode, result.stderr)
-        archive = remote / ("taiwan-new-books-manifest-" + digest_bytes(previous_bytes) + ".json")
-        self.assertEqual(previous_bytes, archive.read_bytes())
-        self.assertTrue((remote / old['data_asset']).is_file())
-        self.assertEqual(new, json.loads((remote / OUTPUT_MANIFEST).read_text()))
-
-    def test_workflow_data_upload_failure_preserves_stable_manifest(self):
-        out, _ = self.build([self.source()])
-        remote = self.root / "remote"; remote.mkdir()
-        (remote / '.release').touch()
-        (remote / OUTPUT_MANIFEST).write_text('previous manifest')
-        result = self.run_workflow(out, ["Upload immutable data asset", "Publish stable manifest LAST"], fail_upload=True)
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual('previous manifest', (remote / OUTPUT_MANIFEST).read_text())
-
-    def test_workflow_existing_wrong_data_never_clobbers_or_publishes(self):
-        out, m = self.build([self.source()])
-        remote = self.root / "remote"; remote.mkdir()
-        (remote / '.release').touch()
-        (remote / m['data_asset']).write_bytes(b'conflicting bytes')
-        (remote / OUTPUT_MANIFEST).write_text('previous manifest')
-        result = self.run_workflow(out, ["Upload immutable data asset", "Publish stable manifest LAST"])
-        self.assertNotEqual(0, result.returncode)
-        self.assertEqual(b'conflicting bytes', (remote / m['data_asset']).read_bytes())
-        self.assertEqual('previous manifest', (remote / OUTPUT_MANIFEST).read_text())
-
-    def test_workflow_recovers_interrupted_first_publish_without_manifest(self):
-        out, m = self.build([self.source()])
-        remote = self.root / "remote"; remote.mkdir()
-        (remote / '.release').touch()
-        shutil.copyfile(out / m['data_asset'], remote / m['data_asset'])
-        result = self.run_workflow(out, ["Compare with published manifest"])
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual('changed=true\n', (self.root / 'github-output').read_text())
-        result = self.run_workflow(out, ["Upload immutable data asset", "Archive immutable manifest for rollback",
-                                         "Publish stable manifest LAST"])
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertTrue((remote / OUTPUT_MANIFEST).is_file())
-
-    def test_workflow_unchanged_content_skips_publish(self):
-        out, m = self.build([self.source()])
-        remote = self.root / "remote"; remote.mkdir()
-        (remote / '.release').touch()
-        (remote / OUTPUT_MANIFEST).write_text(json.dumps(m))
-        result = self.run_workflow(out, ["Compare with published manifest"])
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual('changed=false\n', (self.root / 'github-output').read_text())
-
-    def test_publication_workflow_orders_immutable_data_before_stable_manifest(self):
+    def test_workflow_schedule_and_dispatch_are_build_only(self):
         workflow = Path(__file__).resolve().parents[2] / ".github/workflows/build-taiwan-new-books-index.yml"
         text = workflow.read_text(encoding="utf-8")
-        data = text.index("- name: Upload immutable data asset")
-        manifest = text.index("- name: Publish stable manifest LAST")
-        self.assertLess(data, manifest)
-        self.assertNotIn("--clobber", text[data:manifest])
-        self.assertNotIn("gh release delete", text)
-        self.assertIn('sha256_file(existing)', text[data:manifest])
-        self.assertIn('["data_asset"]', text[data:manifest])
-        self.assertNotIn('["content_version"]', text[data:manifest])
-        self.assertIn('previous.get("content_version")', text)
-        self.assertIn('--clobber', text[manifest:])
+        self.assertIn("  schedule:", text)
+        self.assertIn("  workflow_dispatch:", text)
+        self.assertIn("permissions:\n  contents: read\n", text)
+        self.assertIn("persist-credentials: false", text)
+        self.assertEqual(["Check out repository", "Set up Python", "Run builder tests", "Build and validate index"],
+                         [line.split("- name: ", 1)[1] for line in text.splitlines() if "- name: " in line])
+        for forbidden in ("contents: write", "gh release", "github.token", "RELEASE_TAG", "--clobber"):
+            self.assertNotIn(forbidden, text)
+        self.assertEqual([
+            'python3 -m unittest discover -s scripts/taiwan_new_books -p "test_*.py"',
+            'python3 scripts/taiwan_new_books/build_index.py --output-dir "$OUTPUT_DIR"',
+        ], [line.split("run: ", 1)[1] for line in text.splitlines() if "run: " in line])
 
 
 if __name__ == "__main__":

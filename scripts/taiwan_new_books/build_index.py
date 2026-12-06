@@ -30,21 +30,24 @@ SOURCE_PAGE = (
 LICENSE = {"name": "政府資料開放授權條款第1版", "identifier": "OGDL-1.0",
            "url": "https://data.gov.tw/license"}
 ATTRIBUTION = "國家圖書館（National Central Library, Taiwan）— 臺灣出版新書預告書訊；依政府資料開放授權條款第1版利用。"
-BUILDER_VERSION = "3"
+BUILDER_VERSION = "4"
 FORMAT_VERSION = 2
 SQLITE_SCHEMA_VERSION = 3
-RAW_LAYOUT_VERSION = 1
+RAW_LAYOUT_VERSION = 2
 NORMALIZATION_VERSION = 1
 APPLICATION_ID = 1347114062
-USER_AGENT = "PageKeep-Taiwan-New-Books-Index/3 (+https://github.com/sapling1107/PageKeep-Data)"
+USER_AGENT = f"PageKeep-Taiwan-New-Books-Index/{BUILDER_VERSION} (+https://github.com/sapling1107/PageKeep-Data)"
 OUTPUT_MANIFEST = "taiwan-new-books-manifest.json"
 OFFICIAL_HOSTS = {"isbn.ncl.edu.tw", "www.ncl.edu.tw"}
-REQUIRED_HEADERS = {"申請書名", "作者", "出版機構", "預訂出版日", "ISBN", "頁數",
+PUBLISHER_HEADER = "出版機構"
+PUBLISHER_SHORT_HEADER = "出版機構簡稱"
+PUBLISHER_HEADERS = {PUBLISHER_HEADER, PUBLISHER_SHORT_HEADER}
+REQUIRED_HEADERS = {"申請書名", "作者", "預訂出版日", "ISBN", "頁數",
                     "作品語文", "作品語文(其他)", "出版形式"}
 COMMON_HYPHENS = "-‐‑‒–—―−－"
 PUNCTUATION = set("·・:：,，.。!！?？;；/／\\()（）[]【】「」『』\"“”'‘’")
 RAW_FIELDS = {
-    "title": "申請書名", "author_raw": "作者", "publisher": "出版機構",
+    "title": "申請書名", "author_raw": "作者", "publisher": PUBLISHER_HEADER,
     "publication_date_raw": "預訂出版日", "isbn_raw": "ISBN", "page_count_raw": "頁數",
     "language_raw": "作品語文", "language_other_raw": "作品語文(其他)",
     "edition_raw": "版次", "binding_raw": "裝訂方式", "binding_other_raw": "其他裝訂方式",
@@ -55,7 +58,11 @@ BOOK_COLUMNS = {"id", "source_id", "source_row", "raw_layout_id", "raw_extras_va
                 "normalized_title", "normalized_author", *RAW_FIELDS}
 SOURCE_COLUMNS = {"id", "source_key", "month", "identifier", "url", "sha256", "record_count"}
 LAYOUT_COLUMNS = {"id", "layout_version", "keys_json"}
-RAW_HEADER_TO_COLUMN = {header: column for column, header in RAW_FIELDS.items()}
+RAW_HEADER_TO_COLUMN_V1 = {header: column for column, header in RAW_FIELDS.items()}
+RAW_HEADER_TO_COLUMN = {
+    1: RAW_HEADER_TO_COLUMN_V1,
+    2: {**RAW_HEADER_TO_COLUMN_V1, PUBLISHER_SHORT_HEADER: "publisher"},
+}
 
 
 class BuildError(RuntimeError):
@@ -236,6 +243,12 @@ def load_sources_config(path: Path) -> list[dict]:
         raise BuildError("Invalid sources config; expected a sources array") from error
 
 
+def has_required_headers(headers: set[str], layout_version: int) -> bool:
+    if layout_version == 1:
+        return REQUIRED_HEADERS.issubset(headers) and PUBLISHER_HEADER in headers
+    return REQUIRED_HEADERS.issubset(headers) and len(PUBLISHER_HEADERS & headers) == 1
+
+
 def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
     if not resources:
         raise BuildError("At least one explicit source is required")
@@ -271,8 +284,12 @@ def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
                 raise BuildError("Empty or HTML source instead of CSV")
             reader = csv.reader(io.StringIO(body.decode("utf-8-sig"), newline=""), strict=True)
             headers = next(reader, [])
-            if (len(headers) != len(set(headers)) or not REQUIRED_HEADERS.issubset(headers)):
-                raise BuildError("Missing/duplicate CSV headers; unexpected schema")
+            header_set = set(headers)
+            if len(headers) != len(header_set) or not has_required_headers(header_set, RAW_LAYOUT_VERSION):
+                raise BuildError(f"Missing/duplicate CSV headers; unexpected schema: {month} {url}")
+            fixed_headers = {key: column for key, column in RAW_HEADER_TO_COLUMN[RAW_LAYOUT_VERSION].items()
+                             if key in header_set}
+            empty_fields = dict.fromkeys(RAW_FIELDS, "")
             for row_number, values in enumerate(reader, start=2):
                 if not values or all(not v.strip() for v in values):
                     continue
@@ -283,7 +300,7 @@ def read_sources(resources: list[dict]) -> tuple[list[dict], list[dict]]:
                     raise BuildError(f"CSV row {row_number} has blank title")
                 isbn10, isbn13, normalized = parse_isbns(raw["ISBN"])
                 books.append({"source_key": source_key, "source_row": row_number, "_raw_record": raw,
-                              **{field: raw.get(header, "") for field, header in RAW_FIELDS.items()},
+                              **empty_fields, **{column: raw[key] for key, column in fixed_headers.items()},
                               "isbn10": isbn10, "isbn13": isbn13, "normalized_isbn": normalized,
                               "valid_isbns_json": canonical(normalized_isbns(raw["ISBN"])),
                               "page_count": parse_page_count(raw["頁數"]),
@@ -326,9 +343,10 @@ def coverage(sources: list[dict]) -> dict:
 
 def decode_layout(layout: dict) -> list[str]:
     keys = json.loads(layout["keys_json"])
-    if (layout["layout_version"] != RAW_LAYOUT_VERSION or not isinstance(keys, list)
+    version = layout["layout_version"]
+    if (type(version) is not int or version not in RAW_HEADER_TO_COLUMN or not isinstance(keys, list)
             or not all(isinstance(key, str) for key in keys) or keys != sorted(set(keys))
-            or not REQUIRED_HEADERS.issubset(keys)):
+            or not has_required_headers(set(keys), version)):
         raise BuildError("Invalid raw layout")
     return keys
 
@@ -339,14 +357,15 @@ def reconstruct_raw_record(book: dict, layout: dict, extras: str | list | None =
     if extras is None:
         extras = book["raw_extras_values_json"]
     values = json.loads(extras) if isinstance(extras, str) else extras
-    extra_keys = [key for key in keys if key not in RAW_HEADER_TO_COLUMN]
+    header_to_column = RAW_HEADER_TO_COLUMN[layout["layout_version"]]
+    extra_keys = [key for key in keys if key not in header_to_column]
     if (not isinstance(values, list) or len(values) != len(extra_keys)
             or not all(isinstance(value, str) for value in values)):
         raise BuildError("Invalid raw extras positional array")
     raw = dict(zip(extra_keys, values))
     for key in keys:
-        if key in RAW_HEADER_TO_COLUMN:
-            value = book[RAW_HEADER_TO_COLUMN[key]]
+        if key in header_to_column:
+            value = book[header_to_column[key]]
             if not isinstance(value, str):
                 raise BuildError("Mapped raw value is not text")
             raw[key] = value
@@ -443,7 +462,7 @@ def create_database(path: Path, sources: list[dict], books: list[dict], version:
                 keys = sorted(raw)
                 encoded = {**book, "source_id": source_ids[book["source_key"]],
                            "raw_layout_id": layout_ids[canonical(keys)],
-                           "raw_extras_values_json": canonical([raw[key] for key in keys if key not in RAW_HEADER_TO_COLUMN])}
+                           "raw_extras_values_json": canonical([raw[key] for key in keys if key not in RAW_HEADER_TO_COLUMN[RAW_LAYOUT_VERSION]])}
                 yield tuple(encoded[column] for column in columns)
 
         connection.executemany(f"INSERT INTO books ({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})", encoded_rows())
@@ -535,6 +554,8 @@ def validate_outputs(output_dir: Path) -> None:
             raise BuildError("Virtual tables/FTS are outside this contract")
         layouts = {row[0]: {"id": row[0], "layout_version": row[1], "keys_json": row[2]}
                    for row in connection.execute("SELECT id,layout_version,keys_json FROM raw_layouts")}
+        if any(layout["layout_version"] != manifest["raw_layout_version"] for layout in layouts.values()):
+            raise BuildError("Raw layout version mismatch")
         layout_keys = [tuple(decode_layout(layout)) for layout in layouts.values()]
         if (len(set(layout_keys)) != len(layout_keys) or not layouts
                 or sorted(layouts) != list(range(1, len(layouts) + 1))
@@ -549,8 +570,11 @@ def validate_outputs(output_dir: Path) -> None:
             book = dict(zip(names, row))
             if any(type(book[key]) is not int or book[key] <= 0 for key in ("id", "source_id", "source_row", "raw_layout_id")):
                 raise BuildError("Invalid internal integer identity/ordinal")
-            raw = reconstruct_raw_record(book, layouts[book["raw_layout_id"]])
-            if book["source_row"] < 2 or any(book[column] != "" for column, key in RAW_FIELDS.items() if key not in raw):
+            layout = layouts[book["raw_layout_id"]]
+            raw = reconstruct_raw_record(book, layout)
+            header_to_column = RAW_HEADER_TO_COLUMN[layout["layout_version"]]
+            present_columns = {header_to_column[key] for key in raw if key in header_to_column}
+            if book["source_row"] < 2 or any(book[column] != "" for column in RAW_FIELDS.keys() - present_columns):
                 raise BuildError("Invalid source ordinal or nonempty absent raw field")
             used_layouts.add(book["raw_layout_id"])
             if (book["normalized_title"] != normalize_text(raw["申請書名"])
